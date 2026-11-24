@@ -28,3 +28,8 @@ anti-drone-pkg/thirdparty/
 anti-drone-pkg/bridge/*.so
 anti-drone-pkg/tools/dds_log_reader
 anti-drone-pkg/tools/dds_receiver
+
+# Internal documents kept local only (removed from Git history).
+/团队分工方案.docx
+/融合调试问题记录与说明.docx
+/融合调试问题记录与说明.pdf
