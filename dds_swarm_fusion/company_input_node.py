@@ -45,6 +45,42 @@ TARGET_CLASS = {
     5: "large_target",
     6: "other",
 }
+ACOUSTIC_TARGET_CLASS = {
+    0: "bird",
+    1: "drone",
+    2: "large_target",
+    3: "unknown",
+    4: "vehicle",
+    5: "person",
+    6: "other",
+}
+
+
+def acoustic_class_for(target_type):
+    """Map the acoustic protocol enum to the normalized target class."""
+    try:
+        target_type = int(target_type)
+    except (TypeError, ValueError):
+        return "unknown"
+    return ACOUSTIC_TARGET_CLASS.get(target_type, "unknown")
+
+
+def acoustic_azimuth_to_enu(
+    azimuth_deg,
+    *,
+    offset_deg=0.0,
+    convention="north_cw",
+):
+    """Convert acoustic azimuth to ENU radians after applying calibration."""
+    corrected_deg = float(azimuth_deg) + float(offset_deg)
+    convention = str(convention).lower()
+    if convention == "north_cw":
+        return radians(90.0 - corrected_deg)
+    if convention == "enu":
+        return radians(corrected_deg)
+    raise ValueError(
+        "acoustic input_azimuth_convention must be north_cw or enu"
+    )
 
 
 def load_company_scenario(scenario_path: Path):
@@ -229,6 +265,72 @@ class CompanyInputNode:
         self._last_source_monotonic = None
         self._last_source_timestamp_ms = None
         self.last_data_received_at = None
+
+    def _acoustic_processing(self, device_id):
+        """Return serializable acoustic calibration and tracking settings."""
+        settings = {
+            "input_azimuth_convention": "north_cw",
+            "azimuth_offset_deg": 0.0,
+            "elevation_offset_deg": 0.0,
+            "association_gate_sigma": 2.5,
+            "min_gate_deg": 3.0,
+            "max_gate_deg": 8.0,
+            "confirm_hits": 3,
+            "confirm_window_s": 4.0,
+            "low_confidence": 0.30,
+            "low_confidence_extra_hits": 1,
+            "max_residual_rms_deg": 6.0,
+            "raw_id_mismatch_penalty": 0.35,
+            "coast_seconds": 5.0,
+        }
+        acoustic = getattr(self.config, "acoustic", None)
+        processing = getattr(acoustic, "processing", None)
+        calibration = getattr(processing, "calibration", None)
+        tracker = getattr(processing, "tracker", None)
+        publication = getattr(processing, "publication", None)
+
+        def update_from(namespace, names):
+            if namespace is None:
+                return
+            for name in names:
+                if hasattr(namespace, name):
+                    settings[name] = getattr(namespace, name)
+
+        update_from(
+            calibration,
+            (
+                "input_azimuth_convention",
+                "azimuth_offset_deg",
+                "elevation_offset_deg",
+            ),
+        )
+        devices = getattr(calibration, "devices", None)
+        per_device = (
+            vars(devices).get(str(int(device_id)))
+            if devices is not None and hasattr(devices, "__dict__")
+            else None
+        )
+        update_from(
+            per_device,
+            ("azimuth_offset_deg", "elevation_offset_deg"),
+        )
+        update_from(
+            tracker,
+            (
+                "association_gate_sigma",
+                "min_gate_deg",
+                "max_gate_deg",
+                "confirm_hits",
+                "confirm_window_s",
+                "low_confidence",
+                "low_confidence_extra_hits",
+                "max_residual_rms_deg",
+                "raw_id_mismatch_penalty",
+            ),
+        )
+        update_from(publication, ("coast_seconds",))
+        settings["device_id"] = int(device_id)
+        return settings
 
     def _initial_sensor_info(self):
         configs = {
@@ -429,13 +531,50 @@ class CompanyInputNode:
         }
 
     def _acoustic(self, obj):
-        sid, _ = self._use_station("acoustic", obj)
+        sid, info = self._use_station("acoustic", obj)
+        processing = self._acoustic_processing(obj.device_id)
+        convention = str(processing["input_azimuth_convention"]).lower()
+        raw_azimuth_deg = float(obj.target_yaw_deg)
+        corrected_azimuth_deg = (
+            raw_azimuth_deg + float(processing["azimuth_offset_deg"])
+        )
+        elevation_deg = (
+            float(obj.target_pitch_deg)
+            + float(processing["elevation_offset_deg"])
+        )
+        info["azimuth_convention"] = "enu"
+        info["acoustic_processing"] = processing
         return sid, {
             "track_id": int(obj.target_id),
-            "az": radians(obj.target_yaw_deg),
-            "el": math.radians(float(obj.target_pitch_deg)),
-            "cls": TARGET_CLASS.get(int(obj.target_type), "unknown"),
+            "raw_track_id": int(obj.target_id),
+            "az": acoustic_azimuth_to_enu(
+                raw_azimuth_deg,
+                offset_deg=processing["azimuth_offset_deg"],
+                convention=convention,
+            ),
+            "el": math.radians(elevation_deg),
+            "sig_az": float(info.get("sig_az", math.radians(3.0))),
+            "sig_el": float(info.get("sig_el", math.radians(8.0))),
+            "point_count": int(getattr(obj, "point_count", 1)),
+            "confidence": float(obj.confidence) / 100.0,
+            "cls": acoustic_class_for(obj.target_type),
             "cls_conf": float(obj.confidence) / 100.0,
+            "target_type": int(obj.target_type),
+            "raw_azimuth_deg": raw_azimuth_deg,
+            "corrected_azimuth_deg": corrected_azimuth_deg,
+            "azimuth_convention": "enu",
+            "device_roll_deg": float(getattr(obj, "device_roll_deg", 0.0)),
+            "device_pitch_deg": float(
+                getattr(obj, "device_pitch_deg", 0.0)
+            ),
+            "device_yaw_deg": float(getattr(obj, "device_yaw_deg", 0.0)),
+            "target_roll_deg": float(getattr(obj, "target_roll_deg", 0.0)),
+            "calibration_azimuth_offset_deg": float(
+                processing["azimuth_offset_deg"]
+            ),
+            "calibration_elevation_offset_deg": float(
+                processing["elevation_offset_deg"]
+            ),
         }
 
     def ingest(self, unit_tag, source_time, obj):
