@@ -25,6 +25,30 @@ acoustic:
     elevation_sigma: 8.0          # 俯仰角误差 σ (°)，地面阵列测高差
     frequency_sigma: 50.0         # 频率测量误差 σ (Hz)
 
+  # 声设备融合前处理。协议 target_yaw 为正北 0°、顺时针为正，
+  # 输入层统一转换为融合内部 ENU 方位角（正东 0°、逆时针为正）。
+  processing:
+    calibration:
+      input_azimuth_convention: north_cw
+      azimuth_offset_deg: 0.0
+      elevation_offset_deg: 0.0
+      # 现场标定后可按设备覆盖，例如：
+      # devices:
+      #   "4201": {azimuth_offset_deg: 1.5, elevation_offset_deg: -2.0}
+      devices: {}
+    tracker:
+      association_gate_sigma: 2.5
+      min_gate_deg: 3.0
+      max_gate_deg: 8.0
+      confirm_hits: 3
+      confirm_window_s: 4.0
+      low_confidence: 0.30
+      low_confidence_extra_hits: 1
+      max_residual_rms_deg: 6.0
+      raw_id_mismatch_penalty: 0.35
+    publication:
+      coast_seconds: 5.0
+
   # 环境因素
   environment:
     ambient_noise_db: 30.0        # 环境噪声 (dB)，野外安静环境

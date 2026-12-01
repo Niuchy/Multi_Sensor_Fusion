@@ -401,6 +401,7 @@ class Fusion:
     # 3种子短网格(10/20/50m间距)在45/55m间对照后取55m：可显著减少50m
     # 场景中的雷达碎片重复轨；10m召回约损失1.4个百分点，报告需保留该权衡。
     LASER_POS_GATE_M = 55.0                # 激光位置航迹最小绝对门(m)
+    ACOUSTIC_MAX_RESIDUAL_DEG = 8.0        # 声测向融合绝对残差上限
 
     @staticmethod
     def _sig_for(sid, kind):
@@ -931,9 +932,14 @@ class Fusion:
             sp = self.pos3[sid]
             sig = self.sig.get(sid, DEF_SIG)
             abs_cap = np.deg2rad(self.ABS_CAP_DEG)
+            kind = self.kinds.get(sid, "")
+            if kind == "acoustic":
+                abs_cap = max(
+                    abs_cap,
+                    np.deg2rad(self.ACOUSTIC_MAX_RESIDUAL_DEG),
+                )
             if self.adaptive_bearing_gates:
                 abs_cap = max(abs_cap, 3.0 * abs(float(sig)))
-            kind = self.kinds.get(sid, "")
             consumed = set()
             if self.tracks and bts:
                 C = np.full((len(self.tracks), len(bts)), 1e6)
@@ -954,7 +960,13 @@ class Fusion:
                         bound = ft.source_bindings.get(sid)
                         local_sig = max(float(bt.get("sig_az", sig)), 1e-6)
                         resid = wrap(bt["az"] - exp_az)
-                        if abs(resid) > max(abs_cap, 3*local_sig):
+                        residual_cap = max(abs_cap, 3 * local_sig)
+                        if kind == "acoustic":
+                            residual_cap = min(
+                                residual_cap,
+                                np.deg2rad(self.ACOUSTIC_MAX_RESIDUAL_DEG),
+                            )
+                        if abs(resid) > residual_cap:
                             continue
                         innovation = ft.bearing_innovation(
                             sp, bt["az"], local_sig, bt.get("el"), bt.get("sig_el"))
@@ -990,6 +1002,16 @@ class Fusion:
                                              normalized_cost=round(float(C[fi, bi]), 2),
                                              mode="bearing", el=bt.get("el"),
                                              S=Sv, sig_deg=round(float(np.degrees(sig)), 3))
+                        if kind == "acoustic":
+                            for key in (
+                                "acoustic_quality_score",
+                                "acoustic_recent_hits",
+                                "acoustic_required_hits",
+                                "acoustic_median_confidence",
+                                "acoustic_residual_rms_deg",
+                            ):
+                                if key in bt:
+                                    ft.assoc[sid][key] = bt[key]
                         self._apply_track_evidence(ft, bt, kind)
                         if kind == "rf_df":
                             unique = (np.count_nonzero(geometry_matches[:, bi]) == 1
@@ -1431,6 +1453,9 @@ class Fusion:
             laser_pos_gate_m=float(self.LASER_POS_GATE_M),
             az_abs_cap_deg=float(self.ABS_CAP_DEG), block_deg=float(self.BLOCK_DEG),
             adaptive_bearing_gates=bool(self.adaptive_bearing_gates),
+            acoustic_max_residual_deg=float(
+                self.ACOUSTIC_MAX_RESIDUAL_DEG
+            ),
             tri_confirm=int(self.TRI_CONFIRM),
             radar_alt_assoc_scale_m=float(self.RADAR_ALT_ASSOC_SCALE_M),
             merge_dist=float(self.MERGE_DIST_3D),

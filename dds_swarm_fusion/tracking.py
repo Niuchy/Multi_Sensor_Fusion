@@ -224,7 +224,12 @@ class BearingTrack:
         self.cls = None          # 光电视觉类别 / 射频协议
         self.cls_conf = 0.0
         self.extra = {}
+        self.hit_times = []
+        self.confidence_samples = []
+        self.residual_samples = []
+        self.raw_track_ids = []
         self._capture_measurement(meas, initialize=True)
+        self._record_measurement(meas)
 
     @staticmethod
     def _finite(value):
@@ -277,6 +282,49 @@ class BearingTrack:
             self.extra["rf_freq"] = float(freq)
         if self._finite(meas.get("confidence")):
             self.extra["rf_confidence"] = float(meas["confidence"])
+        for key in (
+            "raw_track_id",
+            "point_count",
+            "target_type",
+            "raw_azimuth_deg",
+            "corrected_azimuth_deg",
+            "azimuth_convention",
+            "device_roll_deg",
+            "device_pitch_deg",
+            "device_yaw_deg",
+            "target_roll_deg",
+            "calibration_azimuth_offset_deg",
+            "calibration_elevation_offset_deg",
+        ):
+            if key in meas:
+                self.extra[key] = meas[key]
+
+    def _record_measurement(self, meas, residual=None):
+        if not meas:
+            return
+        timestamp_ms = meas.get("timestamp_ms")
+        try:
+            timestamp = float(timestamp_ms) / 1000.0
+        except (TypeError, ValueError):
+            timestamp = (
+                self.hit_times[-1] + max(float(self.dt), 0.001)
+                if self.hit_times
+                else 0.0
+            )
+        if np.isfinite(timestamp):
+            self.hit_times.append(timestamp)
+            self.hit_times = self.hit_times[-64:]
+        confidence = meas.get("confidence", meas.get("cls_conf"))
+        if self._finite(confidence):
+            self.confidence_samples.append(float(confidence))
+            self.confidence_samples = self.confidence_samples[-64:]
+        raw_track_id = meas.get("raw_track_id", meas.get("track_id"))
+        if raw_track_id is not None:
+            self.raw_track_ids.append(raw_track_id)
+            self.raw_track_ids = self.raw_track_ids[-64:]
+        if residual is not None and self._finite(residual):
+            self.residual_samples.append(float(residual))
+            self.residual_samples = self.residual_samples[-64:]
 
     def predict(self):
         self.az = wrap(self.az + self.rate * self.dt)
@@ -309,6 +357,7 @@ class BearingTrack:
         if self.hits >= 3:
             self.confirmed = True
         self._capture_measurement(meas)
+        self._record_measurement(meas, residual=resid)
 
 
 class BearingTracker:
@@ -317,12 +366,23 @@ class BearingTracker:
     RANGED_SIGMA_GATE = 3.0
 
     def __init__(self, dt, gate_deg=2.5, n_miss_del=8,
-                 ranged_az_gate_deg=2.5, range_gate_m=35.0):
+                 ranged_az_gate_deg=2.5, range_gate_m=35.0,
+                 gate_sigma=3.0, max_gate_deg=None,
+                 raw_id_mismatch_penalty=0.0,
+                 normalize_by_adaptive_gate=False):
         self.dt = dt
         self.gate = np.deg2rad(gate_deg)
         self.ranged_az_gate = np.deg2rad(ranged_az_gate_deg)
         self.range_gate = float(range_gate_m)
         self.n_miss_del = n_miss_del
+        self.gate_sigma = float(gate_sigma)
+        self.max_gate = (
+            None if max_gate_deg is None else np.deg2rad(max_gate_deg)
+        )
+        self.raw_id_mismatch_penalty = float(raw_id_mismatch_penalty)
+        self.normalize_by_adaptive_gate = bool(
+            normalize_by_adaptive_gate
+        )
         self.tracks = []
 
     @staticmethod
@@ -354,8 +414,10 @@ class BearingTracker:
         """
         sig_r = self._measurement_sigma(meas, "sig_r")
         sig_az = self._measurement_sigma(meas, "sig_az")
-        sigma_gate = self.RANGED_SIGMA_GATE
+        sigma_gate = self.gate_sigma
         az_gate = max(self.ranged_az_gate, sigma_gate * sig_az)
+        if self.max_gate is not None:
+            az_gate = min(az_gate, self.max_gate)
         reference_r = max(float(measured_r), float(predicted_r), 1.0)
         local_sigma = float(np.hypot(sig_r, reference_r * sig_az))
         range_gate = max(self.range_gate, sigma_gate * local_sigma)
@@ -395,8 +457,10 @@ class BearingTracker:
                         # 的角误差放宽。旧量测没有 sig_az 时仍为原门限。
                         sig_az = self._measurement_sigma(m, "sig_az")
                         az_gate = max(
-                            self.gate, self.RANGED_SIGMA_GATE * sig_az
+                            self.gate, self.gate_sigma * sig_az
                         )
+                        if self.max_gate is not None:
+                            az_gate = min(az_gate, self.max_gate)
                         local_gate = self.range_gate
                     if d_az >= az_gate:
                         continue
@@ -412,7 +476,24 @@ class BearingTracker:
                             continue
                         C[ti, mi] = local_distance / max(local_gate, 1e-9)
                     else:
-                        C[ti, mi] = d_az / max(self.gate, 1e-9)
+                        cost_gate = (
+                            az_gate
+                            if self.normalize_by_adaptive_gate
+                            else self.gate
+                        )
+                        cost = d_az / max(cost_gate, 1e-9)
+                        track_raw_id = t.extra.get("raw_track_id")
+                        measured_raw_id = m.get(
+                            "raw_track_id", m.get("track_id")
+                        )
+                        if (
+                            self.raw_id_mismatch_penalty > 0.0
+                            and track_raw_id is not None
+                            and measured_raw_id is not None
+                            and track_raw_id != measured_raw_id
+                        ):
+                            cost += self.raw_id_mismatch_penalty
+                        C[ti, mi] = cost
             ri, ci = linear_sum_assignment(C)
             for r, c in zip(ri, ci):
                 if C[r, c] < 1e6:
@@ -455,6 +536,145 @@ class BearingTracker:
             row.update(t.extra)
             out.append(row)
         return out
+
+    def debug(self):
+        return {
+            "total": len(self.tracks),
+            "tentative": sum(not track.confirmed for track in self.tracks),
+            "confirmed": sum(track.confirmed for track in self.tracks),
+            "max_hits": max((track.hits for track in self.tracks), default=0),
+        }
+
+
+class AcousticBearingTracker(BearingTracker):
+    """Acoustic DOA tracker with time-window confirmation and diagnostics."""
+
+    def __init__(self, dt, settings=None):
+        settings = dict(settings or {})
+        super().__init__(
+            dt,
+            gate_deg=float(settings.get("min_gate_deg", 3.0)),
+            n_miss_del=8,
+            gate_sigma=float(settings.get("association_gate_sigma", 2.5)),
+            max_gate_deg=float(settings.get("max_gate_deg", 8.0)),
+            raw_id_mismatch_penalty=float(
+                settings.get("raw_id_mismatch_penalty", 0.35)
+            ),
+            normalize_by_adaptive_gate=True,
+        )
+        self.confirm_hits = int(settings.get("confirm_hits", 3))
+        self.confirm_window_s = float(settings.get("confirm_window_s", 4.0))
+        self.low_confidence = float(settings.get("low_confidence", 0.30))
+        self.low_confidence_extra_hits = int(
+            settings.get("low_confidence_extra_hits", 1)
+        )
+        self.max_residual_rms = np.deg2rad(
+            float(settings.get("max_residual_rms_deg", 6.0))
+        )
+        self.accepted = 0
+        self.rejected = {
+            "invalid_angle": 0,
+            "invalid_confidence": 0,
+            "invalid_point_count": 0,
+        }
+
+    @staticmethod
+    def _finite_number(value):
+        try:
+            return np.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
+    def _valid_measurement(self, measurement):
+        if not self._finite_number(measurement.get("az")):
+            return "invalid_angle"
+        if (
+            measurement.get("el") is not None
+            and not self._finite_number(measurement.get("el"))
+        ):
+            return "invalid_angle"
+        confidence = measurement.get(
+            "confidence", measurement.get("cls_conf", 0.0)
+        )
+        if (
+            not self._finite_number(confidence)
+            or not 0.0 <= float(confidence) <= 1.0
+        ):
+            return "invalid_confidence"
+        try:
+            point_count = int(measurement.get("point_count", 1))
+        except (TypeError, ValueError):
+            return "invalid_point_count"
+        if point_count < 1:
+            return "invalid_point_count"
+        return None
+
+    def _refresh_confirmation(self, track):
+        if not track.hit_times:
+            track.confirmed = False
+            return
+        cutoff = track.hit_times[-1] - self.confirm_window_s
+        recent_hits = sum(timestamp >= cutoff for timestamp in track.hit_times)
+        recent_confidence = track.confidence_samples[-recent_hits:]
+        median_confidence = (
+            float(np.median(recent_confidence))
+            if recent_confidence
+            else 0.0
+        )
+        required_hits = self.confirm_hits
+        if median_confidence < self.low_confidence:
+            required_hits += self.low_confidence_extra_hits
+        recent_residuals = track.residual_samples[-max(0, recent_hits - 1):]
+        residual_rms = (
+            float(np.sqrt(np.mean(np.square(recent_residuals))))
+            if recent_residuals
+            else 0.0
+        )
+        track.confirmed = (
+            recent_hits >= required_hits
+            and residual_rms <= self.max_residual_rms
+        )
+        hit_score = min(1.0, recent_hits / max(required_hits, 1))
+        residual_score = max(
+            0.0,
+            1.0 - residual_rms / max(self.max_residual_rms, 1e-9),
+        )
+        track.extra.update(
+            acoustic_quality_score=float(
+                max(0.0, min(1.0, 0.65 * hit_score + 0.35 * residual_score))
+            ),
+            acoustic_recent_hits=int(recent_hits),
+            acoustic_required_hits=int(required_hits),
+            acoustic_median_confidence=median_confidence,
+            acoustic_residual_rms_deg=float(np.degrees(residual_rms)),
+        )
+
+    def process(self, meas_list):
+        valid = []
+        for measurement in meas_list:
+            reason = self._valid_measurement(measurement)
+            if reason is not None:
+                self.rejected[reason] += 1
+                continue
+            valid.append(measurement)
+        self.accepted += len(valid)
+        super().process(valid)
+        for track in self.tracks:
+            self._refresh_confirmation(track)
+
+    def debug(self):
+        result = super().debug()
+        result.update(
+            accepted=self.accepted,
+            rejected=dict(self.rejected),
+            confirm_hits=self.confirm_hits,
+            confirm_window_s=self.confirm_window_s,
+            gate_deg=[
+                round(float(np.degrees(self.gate)), 3),
+                round(float(np.degrees(self.max_gate)), 3),
+            ],
+        )
+        return result
 
 
 # ============================ 频谱:计数航迹 ============================

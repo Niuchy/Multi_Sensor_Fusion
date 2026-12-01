@@ -11,7 +11,12 @@ from dds_frame import (
     aggregate_spectrum_from_measurements,
     flatten_radar_tracks,
 )
-from tracking import BearingTracker, RadarTracker, SpectrumTracker
+from tracking import (
+    AcousticBearingTracker,
+    BearingTracker,
+    RadarTracker,
+    SpectrumTracker,
+)
 from device_radar import DeviceRadarTracker
 from diagnostics import NodeDiagnostics
 
@@ -45,6 +50,10 @@ class TrackingDdsNode:
             kind = info.get("kind")
             old = old_info.get(sid, {})
             moved = old.get("pos") != info.get("pos")
+            acoustic_settings_changed = (
+                old.get("acoustic_processing")
+                != info.get("acoustic_processing")
+            )
             tracker_class = DeviceRadarTracker if info.get("radar_input_mode") == "device_tracks" else RadarTracker
             if kind == "radar" and (sid not in self.radar_trks or moved or
                                     not isinstance(self.radar_trks[sid], tracker_class)):
@@ -55,10 +64,21 @@ class TrackingDdsNode:
                     sig_el=float(info.get("sig_el", 0.008726646259971648)),
                 )
             elif kind in BEARING_KINDS:
-                cls = EOTracker if kind == "eo" and info.get("eo_quality_aware") else BearingTracker
+                cls = (
+                    EOTracker
+                    if kind == "eo" and info.get("eo_quality_aware")
+                    else AcousticBearingTracker
+                    if kind == "acoustic"
+                    else BearingTracker
+                )
                 if (sid not in self.bearing_trks or not isinstance(self.bearing_trks[sid], cls)
-                        or (moved and cls is not EOTracker)):
-                    self.bearing_trks[sid] = cls(self.dt)
+                        or (moved and cls is not EOTracker)
+                        or (kind == "acoustic" and acoustic_settings_changed)):
+                    self.bearing_trks[sid] = (
+                        cls(self.dt, info.get("acoustic_processing"))
+                        if kind == "acoustic"
+                        else cls(self.dt)
+                    )
         self.sensors_info = new_info
 
     def reset_trackers(self):
@@ -146,8 +166,25 @@ class TrackingDdsNode:
             "max_hits": max((t.hits for t in tracker.tracks), default=0),
             "reason": "累计 3 次命中确认",
         } for sid, tracker in self.radar_trks.items()}
+        bearing_debug = {
+            sid: (
+                tracker.debug()
+                if hasattr(tracker, "debug")
+                else {
+                    "total": len(tracker.tracks),
+                    "tentative": sum(
+                        not track.confirmed for track in tracker.tracks
+                    ),
+                    "confirmed": sum(
+                        track.confirmed for track in tracker.tracks
+                    ),
+                }
+            )
+            for sid, tracker in self.bearing_trks.items()
+        }
         self.diagnostics.publish(last_processed_at=time.time(), tick=tick,
             radar=radar_debug, radar_tracks=msg["radar_tracks"][:100],
+            bearing=bearing_debug,
             reset_count=self.reset_count, dt=self.dt)
 
     def _set_dt(self, tracker, sid, raw):
