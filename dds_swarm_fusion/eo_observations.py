@@ -5,6 +5,7 @@ import os
 
 import yaml
 from device_station import select_station
+from eo_tracking import EOTracker, EOTrackingPolicy
 
 
 DEFAULTS = {
@@ -23,6 +24,7 @@ DEFAULTS = {
     "max_unchanged_s": 3.5, "min_update_interval_ms": 100,
     "max_position_speed_mps": 120.0,
     "max_range_m": 30000.0,
+    "tracker": {},
 }
 
 
@@ -58,6 +60,7 @@ class EOObservations:
             raise ValueError("EO reorder_window_ms must be between 0 and 2000")
         for key in [None, *self.devices]:
             p = self.profile(key)
+            EOTrackingPolicy(**p["tracker"])
             for name in ("use_reported_station", "angles_calibrated", "position_enabled",
                          "altitude_enabled", "elevation_enabled"):
                 if not isinstance(p[name], bool):
@@ -86,7 +89,11 @@ class EOObservations:
                 raise ValueError("Configure one EO station coordinate representation")
 
     def profile(self, device_id):
-        return {**self.defaults, **self.devices.get(str(device_id), {})}
+        device = self.devices.get(str(device_id), {})
+        defaults, overrides = self.defaults.get("tracker", {}), device.get("tracker", {})
+        if not isinstance(defaults, dict) or not isinstance(overrides, dict):
+            raise ValueError("EO tracker must be a settings mapping")
+        return {**self.defaults, **device, "tracker": {**defaults, **overrides}}
 
     def station(self, obj, profile, fallback_enu=None, fallback_label=None):
         enu, lla = profile["station_enu"], profile["station_lla"]
@@ -175,7 +182,7 @@ class EOObservations:
             if range_valid:
                 h["range_stamp"] = timestamp_ms
         out = dict(
-            track_id=int(obj.target_id), source_track_id=int(obj.target_id),
+            track_id=int(obj.target_id), raw_track_id=int(obj.target_id), source_track_id=int(obj.target_id),
             mode=mode, fresh=fresh, timestamp_ms=timestamp_ms,
             raw_timestamp_ms=int(obj.timestamp_ms), track_status=int(obj.track_status),
             fault_status=int(getattr(obj, "fault_status", 0)),
@@ -194,6 +201,9 @@ class EOObservations:
             sig_el=math.radians(float(p["elevation_sigma_deg"])),
             last_position_ms=h.get("position_stamp"), last_angle_ms=h.get("angle_stamp"),
             last_range_ms=h.get("range_stamp"),
+            eo_quality_policy=dict(max_unchanged_s=float(p["max_unchanged_s"]),
+                                   min_update_interval_ms=int(p["min_update_interval_ms"]),
+                                   max_position_speed_mps=float(p["max_position_speed_mps"])),
             # EO class codes differ from radar class codes.
             cls={0: "bird", 1: "drone", 2: "large_target", 3: "unknown",
                  4: "vehicle", 5: "person", 6: "other"}.get(int(obj.target_type), "unknown"),
@@ -211,27 +221,3 @@ class EOObservations:
             history[name + "_value"] = value
             history[name + "_changed"] = stamp
         return (stamp - history[name + "_changed"]) / 1000 <= float(profile["max_unchanged_s"])
-
-
-class EOTracker:
-    """Keep device track identity and observation type; do not refilter L2 twice."""
-    def __init__(self, dt=0.5, timeout_s=12.0):
-        self.dt, self.timeout_s = dt, timeout_s
-        self.entries = {}
-        self.tracks = []  # compatibility with node dt propagation
-
-    def process(self, measurements, timestamp_ms):
-        for entry in self.entries.values():
-            entry["fresh"] = False
-        for m in measurements:
-            if not m.get("fresh") or m.get("mode") == "invalid":
-                continue
-            key = int(m["track_id"])
-            old = self.entries.get(key, {})
-            hits = old.get("hits", 0) + 1
-            self.entries[key] = {**m, "id": key, "hits": hits, "misses": 0}
-        self.entries = {k: v for k, v in self.entries.items()
-                        if timestamp_ms - v["timestamp_ms"] <= self.timeout_s * 1000}
-
-    def export(self):
-        return [dict(v) for v in self.entries.values() if v["hits"] >= 3]

@@ -19,6 +19,25 @@ sensors:  # 2026-11-14 修正：顶层设备配置，与 coordinates / equipment
       range_sigma: 10.0
       azimuth_sigma: 0.3
       elevation_sigma: 0.85
+    processing:
+      tracker:  # 设备 L2 航迹续接；按真实报告时间，不按融合心跳计数。
+        scan_period_s: 3.0
+        timeout_s: 12.0
+        max_gap_s: 9.0
+        relink_window_s: 9.0
+        relink_hits: 2
+        relink_min_span_s: 1.5
+        min_position_gate_m: 30.0
+        max_position_gate_m: 120.0
+        gate_sigma: 3.0
+        position_growth_mps: 8.0
+        max_speed_mps: 150.0
+        max_velocity_delta_mps: 35.0
+        ambiguity_margin: 0.15
+        max_report_age_s: 1.0
+        retired_id_grace_s: 6.0
+        motion_window: 5          # 私有运动预测最多使用最近 5 次独立扫描的真实位置。
+        jump_confirm_hits: 2      # 同 ID 异常位置需跨扫描确认，单点不立即拆轨。
   eo:
     # 2026-11-14：无报文自身 GPS、且 eo_devices.yaml 无专用站址时，临时借用雷达站址。
     # 非光电实测 GPS；设备 1112 仍优先使用 eo_devices.yaml 中已有的近场站址配置。

@@ -13,22 +13,22 @@ from company_dds import Topics
 from output_filter import validate
 
 
-def install_output_filter_api(app, gateway):
+def install_output_filter_api(app, gateway, *, name="output_filter", route="/api/output-filter", validator=validate):
     token = secrets.token_urlsafe(32)
     lock = asyncio.Lock()
 
     def state():
         node = gateway.nodes.get("fusion", {})
         alive = time.time()-gateway.node_received_at.get("fusion", 0) < 5
-        return dict(alive=alive, available=bool(node.get("output_filter")),
-                    state=node.get("output_filter"), token=token,
+        return dict(alive=alive, available=bool(node.get(name)),
+                    state=node.get(name), token=token,
                     server_time=time.time())
 
-    @app.get("/api/output-filter")
+    @app.get(route)
     async def get_state():
         return JSONResponse(state(), headers={"Cache-Control": "no-store"})
 
-    @app.post("/api/output-filter/apply")
+    @app.post(route + "/apply")
     async def apply(request: Request):
         origin = request.headers.get("origin")
         if origin and urlsplit(origin).netloc != request.headers.get("host"):
@@ -46,7 +46,7 @@ def install_output_filter_api(app, gateway):
             data = json.loads(body)
             if not isinstance(data, dict):
                 raise ValueError("请求必须为 JSON 对象")
-            settings = validate(data.get("settings"))
+            settings = validator(data.get("settings"))
             if type(data.get("save")) is not bool or type(data.get("expected_revision")) is not int:
                 raise ValueError("必须提供 save 和 expected_revision")
         except (TypeError, ValueError, UnicodeError) as exc:
@@ -61,7 +61,7 @@ def install_output_filter_api(app, gateway):
             if data["save"] and data.get("expected_saved_hash") != active["saved_hash"]:
                 raise HTTPException(409, "已保存配置已变化，请刷新后重新确认")
             request_id = uuid.uuid4().hex
-            gateway.bus.write(Topics.CONTROL_COMMAND.name, dict(cmd="output_filter_apply",
+            gateway.bus.write(Topics.CONTROL_COMMAND.name, dict(cmd=name + "_apply",
                 request_id=request_id, expires_at=time.time()+5,
                 settings=settings, save=data["save"], instance_id=active["instance_id"],
                 expected_revision=active["revision"], expected_saved_hash=data.get("expected_saved_hash")),

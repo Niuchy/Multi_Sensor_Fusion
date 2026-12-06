@@ -19,6 +19,8 @@ from runtime_config import AREA
 from diagnostics import NodeDiagnostics
 from eo_observations import EOObservations
 from rf_classification import RFClassification
+from acoustic_tracking import AcousticPolicy, finite
+from device_radar import RadarTrackingPolicy
 from device_station import select_station, valid_lla, vector3, SOURCE_LABELS, REASON_LABELS
 
 
@@ -45,6 +47,8 @@ TARGET_CLASS = {
     5: "large_target",
     6: "other",
 }
+ACOUSTIC_CLASS = {0: "bird", 1: "drone", 2: "large_target", 3: "unknown",
+                  4: "vehicle", 5: "person", 6: "other"}
 
 
 def load_company_scenario(scenario_path: Path):
@@ -190,6 +194,8 @@ class CompanyInputNode:
     ):
         self.scenario_path = Path(scenario).resolve()
         self.config = load_company_scenario(self.scenario_path)
+        for device_id in [0, *vars(self.config.radar.devices)]:
+            RadarTrackingPolicy(**self._processing_settings(self.config.radar, device_id).get("tracker", {}))
         self.bus = bus or CompanyDdsBus(source="company_input_node")
         self.diagnostics = NodeDiagnostics("input", self.bus)
         self.stream_id = self.diagnostics.instance_id
@@ -352,9 +358,12 @@ class CompanyInputNode:
 
     def _radar(self, obj):
         sid, info = self._use_station("radar", obj)
+        tracker = self._processing_settings(self.config.radar, obj.device_id).get("tracker", {})
+        policy = RadarTrackingPolicy(**tracker)
         az = radians(90.0 - obj.azimuth_deg) if self.azimuth_convention == "north_cw" else radians(obj.azimuth_deg)
         info["radar_input_mode"] = self.radar_input_mode
-        info["scan_period_s"] = 3.0
+        info["radar_tracker"] = tracker
+        info["scan_period_s"] = policy.scan_period_s
         info["azimuth_convention"] = self.azimuth_convention
         sx, sy, sz = info["pos"]
         if self.converter.valid(obj.lng_deg, obj.lat_deg):
@@ -398,8 +407,14 @@ class CompanyInputNode:
             obj, timestamp_ms, fallback_enu=fallback, fallback_label=label)
         sid, info = self._use_station("eo", obj, {k: v for k, v in measurement.items()
                                                 if k.startswith("station_")})
+        profile = self.eo_observations.profile(obj.device_id)
         info.update(sig_az=measurement["sig_az"], sig_el=measurement["sig_el"],
-                    sig_r=measurement["sig_r"], eo_quality_aware=True)
+                    sig_r=measurement["sig_r"], eo_quality_aware=True,
+                    eo_tracker=profile["tracker"],
+                    eo_calibration={key: profile[key] for key in (
+                        "angles_calibrated", "azimuth_convention", "azimuth_offset_deg",
+                        "elevation_offset_deg", "elevation_enabled", "time_offset_ms",
+                        "range_policy", "position_enabled", "altitude_enabled")})
         return sid, measurement
 
     def _esm(self, obj):
@@ -428,14 +443,60 @@ class CompanyInputNode:
             "rf_classification": self.rf_classification.classify(obj),
         }
 
+    @staticmethod
+    def _processing_settings(cfg, device_id):
+        def plain(value):
+            if isinstance(value, SimpleNamespace):
+                return {key: plain(item) for key, item in vars(value).items()}
+            return value
+        settings = plain(getattr(cfg, "processing", SimpleNamespace()))
+        profile = getattr(getattr(cfg, "devices", None), str(device_id), None)
+        overrides = plain(getattr(profile, "processing", SimpleNamespace()))
+        for section, values in overrides.items():
+            settings[section] = {**settings.get(section, {}), **values}
+        return settings
+
+    def _acoustic_settings(self, device_id):
+        return self._processing_settings(self.config.acoustic, device_id)
+
     def _acoustic(self, obj):
-        sid, _ = self._use_station("acoustic", obj)
+        sid, info = self._use_station("acoustic", obj)
+        settings = self._acoustic_settings(obj.device_id)
+        calibration = settings.get("calibration", {})
+        tracker = settings.get("tracker", {})
+        AcousticPolicy(**tracker)  # reject invalid deployment settings at input.
+        convention = calibration.get("azimuth_convention", "north_cw")
+        if convention not in ("enu", "north_cw"):
+            raise ValueError("Acoustic azimuth_convention must be enu or north_cw")
+        offset = float(calibration.get("azimuth_offset_deg", 0))
+        el_offset = float(calibration.get("elevation_offset_deg", 0))
+        elevation_enabled = calibration.get("elevation_enabled", False)
+        if not isinstance(elevation_enabled, bool) or not all(map(math.isfinite, (offset, el_offset))):
+            raise ValueError("Invalid acoustic calibration")
+        raw_az = finite(obj.target_yaw_deg)
+        angle_valid = raw_az is not None and (
+            0 <= raw_az <= 360 if convention == "north_cw" else -180 <= raw_az <= 360)
+        corrected = raw_az + offset if angle_valid else None
+        az = None if corrected is None else radians(90-corrected if convention == "north_cw" else corrected)
+        raw_el = finite(obj.target_pitch_deg)
+        el = None if raw_el is None else raw_el + el_offset
+        # The unsigned wire pitch is a direction angle (0..180), not a verified
+        # signed elevation. Enable it only for a site whose upstream mapping is known.
+        el = math.radians(el) if elevation_enabled and el is not None and -90 <= el <= 90 else None
+        confidence = finite(getattr(obj, "confidence", None), -1) / 100
+        confidence = confidence if 0 <= confidence <= 1 else 0.0
+        info.update(acoustic_tracker=tracker, acoustic_calibration=calibration)
         return sid, {
             "track_id": int(obj.target_id),
-            "az": radians(obj.target_yaw_deg),
-            "el": math.radians(float(obj.target_pitch_deg)),
-            "cls": TARGET_CLASS.get(int(obj.target_type), "unknown"),
-            "cls_conf": float(obj.confidence) / 100.0,
+            "raw_track_id": int(obj.target_id),
+            "point_count": int(getattr(obj, "point_count", 1)),
+            "az": az, "el": el, "angle_valid": az is not None,
+            "sig_az": info.get("sig_az", math.radians(3)),
+            "sig_el": info.get("sig_el", math.radians(8)),
+            "raw_azimuth_deg": raw_az, "raw_pitch_deg": raw_el,
+            "confidence": confidence,
+            "cls": ACOUSTIC_CLASS.get(int(obj.target_type), "unknown"),
+            "cls_conf": confidence,
         }
 
     def ingest(self, unit_tag, source_time, obj):
@@ -670,7 +731,9 @@ class CompanyInputNode:
     def emit_idle_frame(self):
         # No synthetic measurements: an empty heartbeat only advances prediction
         # and expiration. Keep the source clock; never mix epoch and replay time.
-        if self.radar_input_mode != "device_tracks" or self.paused or self.pending:
+        direction_active = any(info.get("kind") in ("acoustic", "eo") and info.get("received")
+                              for info in self.sensors_info.values())
+        if (self.radar_input_mode != "device_tracks" and not direction_active) or self.paused or self.pending:
             return
         now = time.monotonic()
         if self._last_source_monotonic is None or now - self._last_emit_monotonic < 0.5:

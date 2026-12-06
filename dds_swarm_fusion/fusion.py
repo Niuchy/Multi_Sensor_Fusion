@@ -121,13 +121,15 @@ class FusedTrack:
         self.report_timestamp_ms = None
         self.last_measurement_ms = None
         self.source_track_id = None
-        # Publication-quality metadata; independent of association/classification.
+        # Publication-quality metadata, independent of filter/Kalman state.
         self.position_update_count = 0
         self.last_position_update_ms = None
+        self.position_observation = None
+        # Fusion-birth time, not last measurement time or device track age.
         self.created_at_s = None
 
     def record_position_update(self, stamp):
-        """One point per new observation time, never prediction or redraw."""
+        """One point per new observation time; never count prediction or redraw."""
         try:
             stamp = float(stamp)
         except (TypeError, ValueError):
@@ -137,6 +139,9 @@ class FusedTrack:
             return
         self.position_update_count += 1
         self.last_position_update_ms = stamp
+        # Freeze the state at the actual position update, not a later heartbeat
+        # prediction. RF output validation consumes this copy without feedback.
+        self.position_observation = dict(timestamp_ms=stamp, x=float(self.x[0]), y=float(self.x[1]))
 
     def predict(self, q=6.0):
         dt = self.dt
@@ -426,6 +431,8 @@ class Fusion:
 
     def _apply_track_evidence(self, fused_track, source_track, kind):
         """把设备航迹的分类与 ESM 身份信息附到已关联融合航迹。"""
+        if kind in {"eo", "acoustic"} and not source_track.get("class_eligible", True):
+            return
         if kind in {"eo", "acoustic"} and source_track.get("cls"):
             fused_track.add_class(
                 source_track["cls"], source_track.get("cls_conf", 0.6)
@@ -527,6 +534,7 @@ class Fusion:
             t.predict()
         assigned_f = set()
         used_r = set()
+        owners = {t.radar_binding: t for t in self.tracks if t.radar_binding is not None}
         if self.tracks and radar_tracks:
             C = np.full((len(self.tracks), len(radar_tracks)), 1e6)
             # C 只保存原有二维门控代价；A 在有效门内叠加高度一致性，
@@ -546,6 +554,8 @@ class Fusion:
                 laser_rows[fi] = has_recent_laser
                 for ri, rt in enumerate(radar_tracks):
                     binding = (rt.get("sensor_id"), rt["id"])
+                    if rt.get("identity_managed") and binding in owners and owners[binding] is not ft:
+                        continue
                     if (rt.get("input_mode") == "device_tracks" and ft.radar_binding is not None
                             and ft.radar_binding[0] == binding[0]):
                         if ft.radar_binding != binding:
@@ -632,6 +642,8 @@ class Fusion:
         for ri, rt in enumerate(radar_tracks):
             if ri in used_r:
                 continue
+            if rt.get("identity_managed") and (rt.get("sensor_id"), rt["id"]) in owners:
+                continue  # An existing owner cannot also spawn a duplicate track.
             R = np.array(rt["cov"])
             x = np.array([rt["x"], rt["y"], rt["vx"], rt["vy"]])
             P = np.diag([R[0, 0], R[1, 1], 50.0 ** 2, 50.0 ** 2]).astype(float)
@@ -813,6 +825,10 @@ class Fusion:
                 for fi, fused_track in enumerate(self.tracks):
                     for oi, observation in enumerate(observations):
                         source_id = observation["track"].get("source_track_id", observation["track"]["id"])
+                        if observation["track"].get("identity_managed"):
+                            owners = [t for t in self.tracks if t.source_bindings.get(sid) == source_id]
+                            if owners and (len(owners) != 1 or owners[0] is not fused_track):
+                                continue
                         bound = fused_track.source_bindings.get(sid)
                         if (bound is not None and bound != source_id
                                 and self.tick-fused_track.sources_seen.get(sid, (-1e30,))[0] <= 4):
@@ -923,18 +939,20 @@ class Fusion:
         leftover = {}
         CHI2 = self.AZ_CHI2
         for sid, bts in bearing_tracks.items():
+            kind = self.kinds.get(sid, "")
             if not self.station_known.get(sid, False):
                 leftover[sid] = []
                 continue
             bts = [b for b in bts if self._track_is_fresh(b)
-                   and b.get("az") is not None and b.get("angle_valid", True)]
+                   and b.get("az") is not None and b.get("angle_valid", True)
+                   and (kind != "acoustic" or b.get("fusion_eligible", True))]
             sp = self.pos3[sid]
             sig = self.sig.get(sid, DEF_SIG)
             abs_cap = np.deg2rad(self.ABS_CAP_DEG)
             if self.adaptive_bearing_gates:
                 abs_cap = max(abs_cap, 3.0 * abs(float(sig)))
-            kind = self.kinds.get(sid, "")
             consumed = set()
+            identity_blocked = set()
             if self.tracks and bts:
                 C = np.full((len(self.tracks), len(bts)), 1e6)
                 # Classification ambiguity is checked BEFORE identity bindings:
@@ -954,7 +972,11 @@ class Fusion:
                         bound = ft.source_bindings.get(sid)
                         local_sig = max(float(bt.get("sig_az", sig)), 1e-6)
                         resid = wrap(bt["az"] - exp_az)
-                        if abs(resid) > max(abs_cap, 3*local_sig):
+                        angular_gate = max(abs_cap, 3*local_sig)
+                        if kind == "acoustic":
+                            angular_gate = min(angular_gate,
+                                np.deg2rad(bt.get("association_cap_deg", 8.0)))
+                        if abs(resid) > angular_gate:
                             continue
                         innovation = ft.bearing_innovation(
                             sp, bt["az"], local_sig, bt.get("el"), bt.get("sig_el"))
@@ -968,6 +990,29 @@ class Fusion:
                                     and self.tick-ft.sources_seen.get(sid, (-1e30,))[0] <= 4):
                                 continue
                             C[fi, bi] = nis/gate + (0 if bound == source_id else 0.05)
+                if kind in ("acoustic", "eo"):
+                    # Direction alone cannot choose between two compatible
+                    # positioned targets. Do this before bindings can hide a rival.
+                    for bi, bt in enumerate(bts):
+                        if kind == "eo" and not bt.get("identity_managed"):
+                            continue
+                        source_id = bt.get("source_track_id", bt["id"])
+                        owners = [fi for fi, ft in enumerate(self.tracks)
+                                  if ft.source_bindings.get(sid) == source_id]
+                        matches = np.flatnonzero(geometry_matches[:, bi])
+                        if len(matches) or owners:
+                            identity_blocked.add(bi)  # also excluded from triangulation births
+                        ambiguous = (len(matches) > 1 or any(
+                            np.count_nonzero(geometry_matches[fi]) > 1 for fi in matches))
+                        owner_conflict = bool(owners) and list(matches) != owners
+                        if (ambiguous or owner_conflict) and len(self.geometry_events) < 30:
+                            self.geometry_events.append(dict(devices=[sid], targets=[source_id],
+                                reason=kind+("_association_ambiguous" if ambiguous else "_owner_conflict"),
+                                candidate_count=len(matches), bound_fused_ids=[self.tracks[fi].id for fi in owners]))
+                        for fi in range(len(self.tracks)):
+                            unique = (len(matches) == 1 and np.count_nonzero(geometry_matches[fi]) == 1)
+                            if not unique or (owners and owners != [fi]):
+                                C[fi, bi] = 1e6
                 fi_idx, bi_idx = linear_sum_assignment(C)
                 for fi, bi in zip(fi_idx, bi_idx):
                     if C[fi, bi] < 1.0:
@@ -990,6 +1035,9 @@ class Fusion:
                                              normalized_cost=round(float(C[fi, bi]), 2),
                                              mode="bearing", el=bt.get("el"),
                                              S=Sv, sig_deg=round(float(np.degrees(sig)), 3))
+                        if kind == "acoustic":
+                            ft.assoc[sid].update(raw_track_id=bt.get("raw_track_id"),
+                                acoustic_quality=bt.get("acoustic_quality", {}))
                         self._apply_track_evidence(ft, bt, kind)
                         if kind == "rf_df":
                             unique = (np.count_nonzero(geometry_matches[:, bi]) == 1
@@ -1013,7 +1061,7 @@ class Fusion:
                             blocked.add(bi)
                             break
             leftover[sid] = [bt for bi, bt in enumerate(bts)
-                             if bi not in consumed and bi not in blocked]
+                             if bi not in consumed and bi not in blocked and bi not in identity_blocked]
         return leftover
 
     def _eo_geometry_step(self, bearing_tracks, leftover):
@@ -1129,8 +1177,13 @@ class Fusion:
                     continue   # 同址,无基线
                 for b1 in leftover[s1]:
                     for b2 in leftover[s2]:
+                        sig1, sig2 = self.sig.get(s1, DEF_SIG), self.sig.get(s2, DEF_SIG)
+                        if self.kinds.get(s1) == "acoustic":
+                            sig1 = max(sig1, float(b1.get("sig_az") or sig1))
+                        if self.kinds.get(s2) == "acoustic":
+                            sig2 = max(sig2, float(b2.get("sig_az") or sig2))
                         res = triangulate(self.pos[s1], b1["az"], self.pos[s2], b2["az"],
-                                          self.sig.get(s1, DEF_SIG), self.sig.get(s2, DEF_SIG))
+                                          sig1, sig2)
                         if res is None:
                             continue
                         pt, cov = res
@@ -1151,7 +1204,8 @@ class Fusion:
                             pt=pt,
                             cov=cov,
                             sources={s1, s2},
-                            cls=b1.get("cls") or b2.get("cls"),
+                            cls=(b1.get("cls") if b1.get("class_eligible", True) else None)
+                                or (b2.get("cls") if b2.get("class_eligible", True) else None),
                             rf_metadata=dict(rf_track) if rf_track else None,
                         ))
         # 净化:已能被现有融合航迹解释的 pending 直接清除。
@@ -1254,7 +1308,7 @@ class Fusion:
                                 seen_tick, keep.sensor_ids_seen.get(sid, -1)
                             )
                         keep.position_sources |= drop.position_sources
-                        # Duplicate histories must not inflate valid point counts.
+                        # Never sum histories of potentially duplicate tracks.
                         keep.position_update_count = max(keep.position_update_count, drop.position_update_count)
                         stamps = [v for v in (keep.last_position_update_ms, drop.last_position_update_ms) if v is not None]
                         keep.last_position_update_ms = max(stamps) if stamps else None
@@ -1309,7 +1363,8 @@ class Fusion:
 
     def step(self, radar_tracks, bearing_tracks, spectrum):
         self.geometry_events = []
-        # Measurement-time age for live/replay; accumulated dt for the demo.
+        # Metadata clock follows measurement time for live/replay streams and
+        # accumulated dt for the demo. New packets never restart a track's age.
         if self.time_s is not None and np.isfinite(float(self.time_s)):
             self._track_clock_s = max(self._track_clock_s, float(self.time_s))
         elif np.isfinite(float(self.dt)):
@@ -1367,6 +1422,7 @@ class Fusion:
                 cls=t.best_class(), rf_id=t.rf_id, conf=round(float(t.conf), 3),
                 position_update_count=t.position_update_count,
                 last_position_update_ms=t.last_position_update_ms,
+                position_observation=t.position_observation,
                 track_age_s=(None if t.created_at_s is None else
                              round(max(0.0, self._track_clock_s-t.created_at_s), 6)),
                 class_evidence=bool(t.class_updates or t.rf_class_evidence),
@@ -1389,6 +1445,7 @@ class Fusion:
             )
             if t.radar_binding is not None:
                 row.update(source_track_id=t.source_track_id,
+                    raw_track_id=t.source_track_id, radar_track_id=t.radar_binding[1],
                     age_ticks=max(0, int(self.tick - (t.last_tick if t.sources_seen else t.last_report_tick))),
                     report_timestamp_ms=t.report_timestamp_ms,
                     last_measurement_ms=t.last_measurement_ms,

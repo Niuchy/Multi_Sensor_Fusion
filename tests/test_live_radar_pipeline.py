@@ -74,7 +74,7 @@ class PipelineTests(unittest.TestCase):
             row = format_track(track, origin=self.input.origin, timestamp_ms=stamp)
             self.assertEqual(row["status"], TRACK_COASTING)
         self.assertEqual(len(set(ids)), 1)
-        self.assertEqual(self.tracking.radar_trks["radar_3152"].entries[89]["hits"], 0)
+        self.assertEqual(self.tracking.radar_trks["radar_3152"].export()[0]["hits"], 0)
 
     def test_real_report_promotes_same_fused_id(self):
         old = self.send(report())["external_tracks"][0]["id"]

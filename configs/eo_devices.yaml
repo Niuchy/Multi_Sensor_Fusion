@@ -19,6 +19,27 @@ defaults:
   use_reported_station: true  # legacy compatibility; valid reported GPS now ALWAYS wins
   max_unchanged_s: 3.5    # conservative stale suspicion, NOT a laser failure verdict
   min_update_interval_ms: 100
+  # Stable local identity; original device IDs are retained as raw_track_id.
+  tracker:
+    timeout_s: 12.0
+    max_gap_s: 3.0
+    relink_window_s: 2.0
+    bearing_relink_window_s: 1.0
+    relink_hits: 2
+    bearing_relink_hits: 3
+    relink_min_span_s: 0.1
+    confirm_hits: 3
+    confirm_window_s: 3.0
+    min_position_gate_m: 20.0
+    max_position_gate_m: 100.0
+    position_growth_mps: 10.0
+    min_angle_gate_deg: 1.0
+    max_angle_gate_deg: 4.0
+    angle_growth_deg_s: 0.5
+    max_angle_rate_deg_s: 45.0
+    ambiguity_margin: 0.15
+    raw_id_preference: 0.05
+    max_report_age_s: 1.0
 devices:  # 修改于 2026-10-28：仅新增实装光电 1112 的配置，其他设备仍使用上面的默认值。
   "1112":  # 新增：设备号来自本批 EOTarget；只适用于本次安装位置，设备搬动后须重新核对。
     station_lla: [120.14089150, 30.11173922, 25.9674]  # 新增：借用录制头中的雷达标定参考站址近似光电站址（用户说明相距约 2 m），非光电实测 GPS；有效报文自身 GPS 仍优先。

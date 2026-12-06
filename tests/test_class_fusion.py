@@ -147,7 +147,9 @@ class ClassPipelineTests(unittest.TestCase):
                     # EO's normal three-hit track confirmation is not bypassed.
                     self.assertEqual(rows[0]["cls"], "unknown" if i < 2 else "drone")
                 self.assertTrue(rows[0]["class_evidence"])
-                self.assertEqual(rows[0]["source_bindings"]["eo_201"], 7)
+                local = self.bus.messages[Topics.SENSOR_TRACKS.name]["bearing_tracks"]["eo_201"][0]
+                self.assertEqual(local["raw_track_id"], 7)
+                self.assertEqual(rows[0]["source_bindings"]["eo_201"], local["source_track_id"])
                 self.assertEqual(_fusion_target_type(rows[0]["cls"]), 0)
                 rows = self.radar(31000)
                 self.assertEqual(rows[0]["id"], ident)

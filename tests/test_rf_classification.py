@@ -223,7 +223,11 @@ class NativePipelineTests(unittest.TestCase):
         observation = rf(stamp)
         for key, value in overrides.items():
             setattr(observation, key, value)
-        return self.p.send(0x1B01, observation)
+        self.p.send(0x1B01, observation)
+        # These inherited regressions assert the historical CORE evidence chain.
+        # The additional output gate is independently covered by the combined
+        # pipeline tests, and must not be bypassed by this intermediate label.
+        return self.p.fusion.fusion.export()
 
     def test_full_input_tracking_fusion_preserves_actual_confidence(self):
         ident = self.p.radar(1000)[0]["id"]

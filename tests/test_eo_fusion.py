@@ -343,7 +343,10 @@ class PipelineTests(unittest.TestCase):
             self.node.ingest(0x1C01, 0, report)
             self.node.flush_due(force=True)
             self.tracker.process_raw(self.bus.messages[Topics.RAW_MEASUREMENTS.name])
-        self.assertEqual(self.tracker.bearing_trks['eo_201'].entries[7]['hits'], 5)
+        tracks = self.tracker.bearing_trks['eo_201'].export()
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]['raw_track_id'], 7)
+        self.assertEqual(tracks[0]['hits'], 5)
 
     def test_source_timestamp_fallback_and_device_offset(self):
         self.node.eo_observations.devices['201'] = {'time_offset_ms': 200}

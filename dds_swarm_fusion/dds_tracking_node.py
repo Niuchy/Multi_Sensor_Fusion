@@ -2,6 +2,7 @@
 
 import argparse
 import time
+from copy import deepcopy
 from eo_observations import EOTracker
 
 from company_dds import CompanyDdsBus, Topics
@@ -12,6 +13,7 @@ from dds_frame import (
     flatten_radar_tracks,
 )
 from tracking import BearingTracker, RadarTracker, SpectrumTracker
+from acoustic_tracking import AcousticBearingTracker
 from device_radar import DeviceRadarTracker
 from diagnostics import NodeDiagnostics
 
@@ -32,7 +34,7 @@ class TrackingDdsNode:
 
     def sync_trackers(self, sensors_info):
         old_info = self.sensors_info
-        new_info = dict(sensors_info)
+        new_info = deepcopy(sensors_info)
         live = set(new_info)
         for sid in list(self.radar_trks):
             if sid not in live or new_info[sid].get("kind") != "radar":
@@ -46,19 +48,40 @@ class TrackingDdsNode:
             old = old_info.get(sid, {})
             moved = old.get("pos") != info.get("pos")
             tracker_class = DeviceRadarTracker if info.get("radar_input_mode") == "device_tracks" else RadarTracker
-            if kind == "radar" and (sid not in self.radar_trks or moved or
+            radar_changed = any(old.get(key) != info.get(key) for key in
+                                ("radar_tracker", "azimuth_convention", "sig_r", "sig_az", "sig_el"))
+            if kind == "radar" and (sid not in self.radar_trks or radar_changed or
+                                    (moved and tracker_class is not DeviceRadarTracker) or
                                     not isinstance(self.radar_trks[sid], tracker_class)):
+                # Device coordinates share a fixed ENU origin. Station GPS jitter
+                # must not replace stable identities; geometry gates still apply.
                 self.radar_trks[sid] = tracker_class(
                     self.dt,
                     sig_r=float(info.get("sig_r", 15.0)),
                     sig_az=float(info.get("sig_az", 0.005235987755982988)),
                     sig_el=float(info.get("sig_el", 0.008726646259971648)),
+                    **({"settings": info.get("radar_tracker")} if tracker_class is DeviceRadarTracker else {}),
                 )
             elif kind in BEARING_KINDS:
-                cls = EOTracker if kind == "eo" and info.get("eo_quality_aware") else BearingTracker
+                cls = (AcousticBearingTracker if kind == "acoustic" else
+                       EOTracker if kind == "eo" and info.get("eo_quality_aware") else BearingTracker)
+                acoustic_changed = kind == "acoustic" and any(
+                    old.get(key) != info.get(key) for key in
+                    ("acoustic_tracker", "acoustic_calibration", "sig_az", "sig_el"))
+                eo_changed = cls is EOTracker and any(old.get(key) != info.get(key)
+                    for key in ("eo_tracker", "eo_calibration", "sig_az", "sig_el"))
                 if (sid not in self.bearing_trks or not isinstance(self.bearing_trks[sid], cls)
-                        or (moved and cls is not EOTracker)):
-                    self.bearing_trks[sid] = cls(self.dt)
+                        or acoustic_changed or eo_changed
+                        or (moved and cls not in (EOTracker, AcousticBearingTracker))):
+                    # Quality-aware EO/acoustic state uses the common ENU basis;
+                    # station GPS jitter must not restart its confirmation.
+                    if cls is AcousticBearingTracker:
+                        self.bearing_trks[sid] = cls(self.dt, settings=info.get("acoustic_tracker"),
+                            sig_az=info.get("sig_az"), sig_el=info.get("sig_el"))
+                    elif cls is EOTracker:
+                        self.bearing_trks[sid] = cls(self.dt, settings=info.get("eo_tracker"))
+                    else:
+                        self.bearing_trks[sid] = cls(self.dt)
         self.sensors_info = new_info
 
     def reset_trackers(self):
@@ -103,8 +126,15 @@ class TrackingDdsNode:
         bearing_tracks = {}
         for sid, tracker in self.bearing_trks.items():
             updated = raw.get("updated_sensors")
-            if isinstance(tracker, EOTracker):
-                tracker.process(measurements.get(sid, {}).get("meas", []),
+            if isinstance(tracker, AcousticBearingTracker):
+                tracker.dt = self.dt
+                tracker.process(measurements.get(sid, {}).get("meas", [])
+                                if updated is None or sid in updated else [],
+                                raw.get("source_timestamp_ms"))
+            elif isinstance(tracker, EOTracker):
+                tracker.dt = self.dt
+                tracker.process(measurements.get(sid, {}).get("meas", [])
+                                if updated is None or sid in updated else [],
                                 int(raw.get("source_timestamp_ms", 0)))
             elif updated is None or sid in updated:
                 self._set_dt(tracker, sid, raw)
@@ -148,6 +178,10 @@ class TrackingDdsNode:
         } for sid, tracker in self.radar_trks.items()}
         self.diagnostics.publish(last_processed_at=time.time(), tick=tick,
             radar=radar_debug, radar_tracks=msg["radar_tracks"][:100],
+            acoustic={sid: tracker.debug() for sid, tracker in self.bearing_trks.items()
+                      if isinstance(tracker, AcousticBearingTracker)},
+            eo={sid: tracker.debug() for sid, tracker in self.bearing_trks.items()
+                if isinstance(tracker, EOTracker)},
             reset_count=self.reset_count, dt=self.dt)
 
     def _set_dt(self, tracker, sid, raw):

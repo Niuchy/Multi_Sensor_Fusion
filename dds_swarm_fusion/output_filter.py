@@ -66,7 +66,10 @@ def validate(settings):
 
 
 class ConfigStore:
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, defaults=None, validator=None, header=None):
+        self.defaults = DEFAULTS if defaults is None else defaults
+        self.validator = validate if validator is None else validator
+        self.header = HEADER if header is None else header
         self.path = Path(path or os.environ.get("SB_OUTPUT_FILTER_CONFIG") or
                          Path(__file__).resolve().parents[1] / "configs/output_filter.yaml").resolve()
 
@@ -76,11 +79,11 @@ class ConfigStore:
         parsed = yaml.safe_load(data)
         if not isinstance(parsed, dict):
             raise ValueError("输出过滤配置必须为 YAML 对象")
-        settings = validate({**DEFAULTS, **parsed})
+        settings = self.validator({**self.defaults, **parsed})
         return settings, hashlib.sha256(data).hexdigest()
 
     def save(self, settings, expected_hash):
-        settings = validate(settings)
+        settings = self.validator(settings)
         with self.path.with_name(self.path.name + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             old = self.path.read_bytes()
@@ -91,7 +94,7 @@ class ConfigStore:
                 stream.write(old)
                 stream.flush()
                 os.fsync(stream.fileno())
-            encoded = (HEADER + yaml.safe_dump(settings, sort_keys=False, allow_unicode=True)).encode("utf-8")
+            encoded = (self.header + yaml.safe_dump(settings, sort_keys=False, allow_unicode=True)).encode("utf-8")
             fd, tmp = tempfile.mkstemp(prefix=".output-filter-", dir=self.path.parent)
             try:
                 with os.fdopen(fd, "wb") as stream:
@@ -107,8 +110,10 @@ class ConfigStore:
 
 
 class OutputFilter:
-    def __init__(self, path=None):
-        self.store = ConfigStore(path)
+    command_name = "output_filter_apply"
+
+    def __init__(self, path=None, *, store=None):
+        self.store = store or ConfigStore(path)
         self.settings, self.saved_hash = self.store.read()
         self.saved_settings = dict(self.settings)
         self.instance_id = uuid.uuid4().hex
@@ -136,7 +141,7 @@ class OutputFilter:
             self.config_error = str(exc)
 
     def command(self, cmd):
-        if cmd.get("cmd") != "output_filter_apply":
+        if cmd.get("cmd") != self.command_name:
             return False
         request_id = cmd.get("request_id")
         if self.last_command and self.last_command["request_id"] == request_id:
@@ -154,7 +159,7 @@ class OutputFilter:
                 raise ValueError("运行参数已被其他操作修改，请刷新后重新确认")
             if type(cmd.get("save")) is not bool:
                 raise ValueError("save 必须为 true/false")
-            settings = validate(cmd.get("settings"))
+            settings = self.store.validator(cmd.get("settings"))
             if cmd["save"]:
                 saved, digest, backup = self.store.save(settings, cmd.get("expected_saved_hash"))
                 self.saved_settings, self.saved_hash = saved, digest
@@ -169,7 +174,7 @@ class OutputFilter:
         self.last_command = result
         return True
 
-    def select(self, all_tracks, eligible_tracks, sensors_info, timestamp_ms):
+    def select(self, all_tracks, eligible_tracks, sensors_info, timestamp_ms, *, additional_reasons=None):
         s = self.settings
         sid = s["reference_radar_id"]
         station = sensors_info.get(sid, {})
@@ -219,6 +224,7 @@ class OutputFilter:
                         reasons.append("height_unavailable")
                     if height is not None and height < s["min_height_m"]:
                         reasons.append("height_below_min")
+            reasons.extend((additional_reasons or {}).get(row["id"], []))
             if not reasons and len(accepted) >= 255:
                 reasons.append("dds_capacity")  # Existing protocol writer has this limit.
             passed = not reasons

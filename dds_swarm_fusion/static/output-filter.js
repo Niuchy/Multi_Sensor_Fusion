@@ -13,6 +13,7 @@
     speed_below_min:'低于最低速度',speed_above_max:'超过最高速度',
     radar_station_unavailable:'参考雷达站址未知',height_unavailable:'目标高度未知',
     height_below_min:'低于最低相对高度',dds_capacity:'超过单包 255 个目标上限',
+    rf_output_unconfirmed:'射频辅助未确认（点数/命中不足或关联有歧义）',
   };
   const trackBadges = window.SbDdsTrackStatus?.create(document, reasons);
   let latest=null, baseline=null, dirty=false, busy=false, pending=null, loading=false;

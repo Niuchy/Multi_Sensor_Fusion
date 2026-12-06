@@ -414,6 +414,7 @@ class Rk3588IntegrationTests(PolicyFixture):
         app = create_app(bus=MemoryBus(), alignment_profile_path=Path(self.temp.name)/'alignment.json')
         client = AsgiClient(app)
         self.assertEqual(client.get('/api/output-filter').status_code, 200)
+        self.assertEqual(client.get('/api/rf-output-filter').status_code, 200)
         self.assertEqual(client.get('/api/official-fusion').status_code, 200)
         self.assertIn('official_fusion', client.get('/api/diagnostics').json())
 

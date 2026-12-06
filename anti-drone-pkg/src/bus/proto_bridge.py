@@ -479,15 +479,15 @@ class ProtoBridge:
         el = detection.get('elevation', 0)
 
         # 目标相对角度
-        target_yaw = int((az or 0) * 100)
+        target_yaw = int((90 - (az or 0)) % 360 * 100)  # ENU -> north clockwise
         target_pitch = int((el or 0) * 100)
         target_roll = 0
 
         # 设备自身经纬高 (同雷达L2格式)
         dlng, dlat, dalt = self._pack_enu(sensor_enu[0], sensor_enu[1], sensor_enu[2])
 
-        target_type = 2  # DRONE
-        confidence = int((detection.get('confidence', 0.6) or 0.6) * 100)
+        target_type = 1  # Acoustic protocol: DRONE (independent of radar enum)
+        confidence = int(detection.get('confidence', 0.6) * 100)
 
         logger.info(f"[DDS] → AcousticTarget tid={tid} az={target_yaw/100:.1f}° dlng={dlng/1e7:.5f}E")
         return self._lib.ad_proto_send_acoustic(
@@ -682,9 +682,9 @@ class ProtoBridge:
             arr[i].device_yaw    = 0
             arr[i].target_roll   = 0
             arr[i].target_pitch  = int(el * 100)
-            arr[i].target_yaw    = int(az * 100)
-            arr[i].target_type   = 2   # DRONE
-            arr[i].confidence    = int((det.get('confidence', 0.6) or 0.6) * 100)
+            arr[i].target_yaw    = int((90 - az) % 360 * 100)
+            arr[i].target_type   = 1   # Acoustic DRONE
+            arr[i].confidence    = int(det.get('confidence', 0.6) * 100)
             arr[i].device_lng_e7 = dlng
             arr[i].device_lat_e7 = dlat
             arr[i].device_alt_dm = dalt

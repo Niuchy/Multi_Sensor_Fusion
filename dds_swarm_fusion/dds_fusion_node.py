@@ -14,15 +14,17 @@ from dds_frame import (
 from fusion import Fusion, evaluate
 from diagnostics import NodeDiagnostics
 from output_filter import OutputFilter
+from rf_output_filter import RFOutputFilter
 
 
 class FusionDdsNode:
-    def __init__(self, bus=None, *, min_confidence=None, output_filter_path=None):
+    def __init__(self, bus=None, *, min_confidence=None, output_filter_path=None, rf_output_filter_path=None):
         self.min_confidence = float(os.environ.get("SB_FUSION_MIN_CONFIDENCE", "0.05")
                                     if min_confidence is None else min_confidence)
         if not 0 <= self.min_confidence <= 1:
             raise ValueError("SB_FUSION_MIN_CONFIDENCE must be finite and within 0–1")
         self.output_filter = OutputFilter(output_filter_path)
+        self.rf_output_filter = RFOutputFilter(rf_output_filter_path)
         self.bus = bus or CompanyDdsBus(source="fusion_node")
         self.sensors = {}
         self.sensors_info = {}
@@ -36,11 +38,19 @@ class FusionDdsNode:
 
     def process_controls(self):
         for cmd in self.bus.read(Topics.CONTROL_COMMAND.name):
-            if isinstance(cmd, dict) and self.output_filter.command(cmd):
-                self.diagnostics.publish(force=True, output_filter=self.output_filter.snapshot())
+            rf_revision = self.rf_output_filter.revision
+            if isinstance(cmd, dict) and (self.output_filter.command(cmd) or self.rf_output_filter.command(cmd)):
+                if self.rf_output_filter.revision != rf_revision:
+                    # Badges must await a batch under the new combined policy.
+                    self.output_filter.last_batch = None
+                    self.output_filter.last_decisions = []
+                self.diagnostics.publish(force=True, output_filter=self.output_filter.snapshot(),
+                                         rf_output_filter=self.rf_output_filter.snapshot())
         if time.monotonic()-self._last_filter_refresh >= 1:
             self.output_filter.refresh_saved()
-            self.diagnostics.publish(output_filter=self.output_filter.snapshot())
+            self.rf_output_filter.refresh_saved()
+            self.diagnostics.publish(output_filter=self.output_filter.snapshot(),
+                                     rf_output_filter=self.rf_output_filter.snapshot())
             self._last_filter_refresh = time.monotonic()
 
     def sync_fusion(self, sensors_info, area=None):
@@ -74,6 +84,7 @@ class FusionDdsNode:
             self.fusion = None
             self.fusion_eo = None
             self.sensors_info = {}
+            self.rf_output_filter.reset()
         elif self.last_tick and tick <= self.last_tick:
             return
         self.stream_id = stream_id
@@ -96,8 +107,14 @@ class FusionDdsNode:
         xchk = self.fusion.step(radar_tracks, bearing_tracks, spectrum)
         fused = self.fusion.export()
         external_tracks = self.fusion.export(include_coasting=True)
+        rf_reasons = self.rf_output_filter.evaluate(external_tracks, tracks_msg.get("measurements", {}),
+            sensors_info, tracks_msg.get("source_timestamp_ms", tick*self.dt*1000))
+        # Classification is an expiring output annotation, never a repeated class
+        # vote or position update in the tracker. All views use the same labels.
+        eligible_ids = {row["id"] for row in fused}
+        fused = [row for row in external_tracks if row["id"] in eligible_ids]
         official_tracks = self.output_filter.select(external_tracks, fused, sensors_info,
-                                                    tracks_msg.get("source_timestamp_ms", 0))
+            tracks_msg.get("source_timestamp_ms", 0), additional_reasons=rf_reasons)
 
         eo_btracks = {
             sid: bearing_tracks[sid]
@@ -154,6 +171,7 @@ class FusionDdsNode:
             ),
         }
 
+        # Preserve internal DDS/WebSocket lists and their original publication order.
         self.bus.write(Topics.FUSED_TRACKS.name, fused_msg, kind="fused_tracks", tick=tick)
         self.bus.write(Topics.FUSED_FRAME.name, frame, kind="frame", tick=tick)
         origin = tracks_msg.get("coordinates", {}).get(
@@ -172,6 +190,7 @@ class FusionDdsNode:
             raise
         self.output_filter.published()
         self.diagnostics.publish(last_processed_at=time.time(), tick=tick,
+            rf_output_filter=self.rf_output_filter.snapshot(),
             output_filter=self.output_filter.snapshot(), official_count=len(official_tracks),
             radar_input=len(radar_tracks), fused_count=len(fused),
             external_count=len(external_tracks), tracks=external_tracks[:100],
@@ -188,6 +207,10 @@ class FusionDdsNode:
         print("fusion_node: sensor tracks -> fused tracks")
         print(f"[DDS 输出过滤] config={self.output_filter.store.path} "
               f"settings={self.output_filter.settings}", flush=True)
+        print(f"[RF 辅助输出] config={self.rf_output_filter.store.path} "
+              f"enabled={self.rf_output_filter.settings['enabled']} "
+              f"block_unmatched={self.rf_output_filter.settings['block_unmatched']} "
+              f"azimuth={self.rf_output_filter.settings['azimuth_convention']}", flush=True)
         while True:
             self.process_controls()
             did_work = False

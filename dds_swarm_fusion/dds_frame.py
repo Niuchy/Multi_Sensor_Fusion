@@ -134,7 +134,8 @@ def build_sensors_dyn(sensors_info, measurements):
                 for x in m.get("meas", []) if x.get("az") is not None
             ]
         else:
-            d["meas"] = [{"az": round(x["az"], 4)} for x in m.get("meas", [])]
+            d["meas"] = [{"az": round(x["az"], 4)} for x in m.get("meas", [])
+                         if x.get("az") is not None]
         sensors_dyn[sid] = d
     return sensors_dyn
 

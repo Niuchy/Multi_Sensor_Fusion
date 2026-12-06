@@ -181,15 +181,22 @@ class StationConfigTests(unittest.TestCase):
             '4201': dict(position=[120.001,30.002,13.]),
             4202: dict(position=[120.01,30.02,17.])}))
 
-    def test_equipment_two_acoustic_ids_and_same_site_explicitly_lla(self):
+    def test_equipment_two_acoustic_ids_use_each_configured_site(self):
         node = CompanyInputNode(ROOT/'configs/equipment.yaml', bus=MemoryBus())
+        configured = yaml.safe_load((ROOT/'configs/equipment.yaml').read_text(encoding='utf-8'))['sensors']
         self.assertEqual(node.sensors_info, {})  # no invented/preseeded devices
         self.assertEqual(set(node.config.station_configs['acoustic']['devices']), {'4201','4202'})
         for kind, device in [('radar',3152),('rf_df',4001),('acoustic',4201),('acoustic',4202)]:
+            # Field station coordinates may differ across Mac and the board.
+            # Verify per-device selection instead of forcing every station onto radar.
+            profile = configured['esm' if kind == 'rf_df' else kind]
+            per_device = profile.get('devices', {}).get(str(device), {})
+            expected_lla = per_device.get('position', profile['position'])
+            self.assertEqual(per_device.get('position_frame', profile['position_frame']), 'WGS84')
             _, info = node._use_station(kind, SimpleNamespace(device_id=device))
             self.assertEqual(info['station_source'], 'configured_lla')
-            self.assertEqual(info['station_lla'], [120.140914917,30.111728668,22.])
-            self.assertEqual(info['pos'], [0.,0.,0.])
+            self.assertEqual(info['station_lla'], expected_lla)
+            self.assertEqual(info['pos'], list(node.converter.to_enu(*expected_lla)))
             self.assertIn('equipment.yaml', info['station_config'])
             if kind == 'acoustic':
                 self.assertIn(f'devices.{device}.position', info['station_config'])

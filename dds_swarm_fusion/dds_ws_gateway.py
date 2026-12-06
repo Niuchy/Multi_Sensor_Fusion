@@ -16,6 +16,7 @@ from json_utils import clean
 from official_fusion_monitor import OfficialFusionMonitor
 from alignment_api import install_alignment_api
 from output_filter_api import install_output_filter_api
+from rf_output_filter import validate as validate_rf_filter
 from runtime_config import AREA
 
 
@@ -116,7 +117,7 @@ class Gateway:
                     cmd = json.loads(await ws.receive_text())
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(cmd, dict) or cmd.get("cmd") == "output_filter_apply":
+                if not isinstance(cmd, dict) or cmd.get("cmd") in {"output_filter_apply", "rf_output_filter_apply"}:
                     # Filter writes use the validated, token-protected HTTP API.
                     continue
                 self.bus.write(
@@ -138,6 +139,8 @@ def create_app(bus=None, *, alignment_profile_path=None):
     app.state.gateway = gateway
     install_alignment_api(app, gateway, alignment_profile_path)
     install_output_filter_api(app, gateway)
+    install_output_filter_api(app, gateway, name="rf_output_filter",
+                              route="/api/rf-output-filter", validator=validate_rf_filter)
 
     @app.on_event("startup")
     async def _startup():

@@ -25,6 +25,31 @@ acoustic:
     elevation_sigma: 8.0          # 俯仰角误差 σ (°)，地面阵列测高差
     frequency_sigma: 50.0         # 频率测量误差 σ (Hz)
 
+  # 声专用质量控制；阈值是初始工程值，需按现场真值回放标定。
+  # 可由场景 sensors.acoustic.processing 或 devices.<ID>.processing 覆盖。
+  processing:
+    calibration:
+      azimuth_convention: north_cw  # dev_proto.h 声协议：北零、顺时针
+      azimuth_offset_deg: 0.0       # 在原始方位角上加偏置后转 ENU
+      elevation_enabled: false      # unsigned pitch 尚未确认等于有符号仰角
+      elevation_offset_deg: 0.0
+    tracker:
+      min_gate_deg: 3.0
+      max_gate_deg: 8.0
+      gate_sigma: 2.5
+      gate_growth_deg_s: 0.5
+      raw_id_penalty: 0.15
+      ambiguity_margin: 0.10
+      confirm_hits: 3
+      confirm_window_s: 4.0
+      min_confirm_span_s: 0.5
+      coast_seconds: 5.0
+      max_report_age_s: 1.0
+      max_residual_rms_deg: 6.0
+      min_detection_confidence: 0.30
+      min_class_confidence: 0.60
+      max_rate_deg_s: 30.0
+
   # 环境因素
   environment:
     ambient_noise_db: 30.0        # 环境噪声 (dB)，野外安静环境
