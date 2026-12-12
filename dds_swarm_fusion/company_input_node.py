@@ -196,6 +196,8 @@ class CompanyInputNode:
         self.config = load_company_scenario(self.scenario_path)
         for device_id in [0, *vars(self.config.radar.devices)]:
             RadarTrackingPolicy(**self._processing_settings(self.config.radar, device_id).get("tracker", {}))
+        for device_id in [0, *vars(self.config.esm.devices)]:
+            self._rf_azimuth_convention(device_id)
         self.bus = bus or CompanyDdsBus(source="company_input_node")
         self.diagnostics = NodeDiagnostics("input", self.bus)
         self.stream_id = self.diagnostics.instance_id
@@ -211,6 +213,8 @@ class CompanyInputNode:
         self.rf_classification = RFClassification(workspace_root())
         LOG.info("频侦型号分类配置: %s；仅补充已关联雷达的未知类别；设备配置=%s",
                  self.rf_classification.path, sorted(self.rf_classification.devices))
+        LOG.info("频侦默认原始方位=%s -> 内部 ENU（东零逆时针）；配置=%s",
+                 self._rf_azimuth_convention(0), self.scenario_path)
         self.area = scenario_area(self.config)
         self.batch_period = float(batch_period)
         self.settle_seconds = float(settle_ms) / 1000.0
@@ -417,18 +421,32 @@ class CompanyInputNode:
                         "range_policy", "position_enabled", "altitude_enabled")})
         return sid, measurement
 
+    def _rf_azimuth_convention(self, device_id):
+        calibration = self._processing_settings(self.config.esm, device_id).get("calibration", {})
+        # Legacy demo reports are already east-zero/CCW. Equipment YAML opts
+        # into the device's north-zero/CW convention; do not change the demo.
+        convention = calibration.get("azimuth_convention", "east_ccw")
+        if convention not in {"east_ccw", "north_cw"}:
+            raise ValueError("RF azimuth_convention must be east_ccw or north_cw")
+        return convention
+
     def _esm(self, obj):
-        sid, _ = self._use_station("rf_df", obj)
+        sid, info = self._use_station("rf_df", obj)
+        convention = self._rf_azimuth_convention(obj.device_id)
+        info.update(raw_azimuth_convention=convention, azimuth_frame="enu")
         band = f"{float(obj.freq_hz) / 1e9:.2f}GHz"
         raw_azimuth = float(obj.azimuth_deg)
         # Site policy: an RF wire angle of exactly 0 degrees is a placeholder,
         # not a direction measurement. Check BEFORE angle wrapping/rounding;
-        # nonzero angles (including 0.01 degrees) keep the existing convention.
+        # nonzero angles (including 0.01 degrees) are converted exactly once.
         angle_valid = raw_azimuth != 0.0
+        azimuth_enu = 90.0 - raw_azimuth if convention == "north_cw" else raw_azimuth
         return sid, {
             "track_id": int(obj.target_id),
-            "az": radians(raw_azimuth) if angle_valid else None,
+            "az": radians(azimuth_enu) if angle_valid else None,
             "raw_azimuth_deg": raw_azimuth,
+            "raw_azimuth_convention": convention,
+            "azimuth_frame": "enu",  # az is ENU radians for tracker, fusion and UI.
             "angle_valid": angle_valid,
             "fresh": angle_valid,
             "quality_reasons": [] if angle_valid else ["rf_zero_azimuth_placeholder"],

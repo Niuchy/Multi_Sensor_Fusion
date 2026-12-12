@@ -1,0 +1,40 @@
+实装频侦方位转换说明（2026-12-11）
+
+1. 输入与内部约定
+实装频侦原始方位：正北为 0°，顺时针增加。
+跟踪、融合、态势显示使用：正东为 0°，逆时针增加（ENU）。
+输入层计算：内部角 = 90° - 原始角，转换为弧度并归一化到 [-π, π)。
+例如：原始 30° -> 内部 60°；90° -> 0°；180° -> -90°；270° -> -180°。
+
+2. 实装配置
+configs/equipment.yaml：
+sensors:
+  esm:
+    processing:
+      calibration:
+        azimuth_convention: north_cw
+
+配置在输入进程启动时读取；改完后需重新启动融合服务，不需要重新编译 C++。
+原演示场景未设置该项时保持 east_ccw，不改变旧演示报文语义。
+设备级 sensors.esm.devices.<设备号>.processing.calibration 可覆盖类型级约定。
+
+3. 转换位置与防止重复转换
+company_input_node.py 的 _esm 在输出标准量测前转换，保留 raw_azimuth_deg。
+量测带 raw_azimuth_convention 和 azimuth_frame=enu，az 为内部 ENU 弧度。
+rf_output_filter.py 对带 ENU 标记的量测直接使用 az，不再按原始方位约定旋转。
+输出过滤界面的“旧量测原始方位约定”只影响无标记的兼容量测，
+不能代替 equipment.yaml 的输入配置。该面板角度补偿仍只影响输出判定。
+雷达、光电、声学现有转换逻辑保持不变，不对它们二次转换。
+
+4. 保留的规则与限制
+原始射频角恰为 0° 时仍按用户指定的占位角处理，不画测向线，不作为角量测。
+原始 90° 转换成内部 0° 是有效正东方向，不会因内部值为 0 而丢弃。
+不改变原始 DDS 报文、FusionMultiTarget 封装、关联门限或分类门槛。
+本次没有新增射频 GPS 位置融合，也没有修改 ID=0、型号白名单或置信度规则。
+角度转换正确不意味着每条射频报文都满足类别修正条件。
+
+5. RK3588 启动
+cd /home/kylin/code/sb_fusion_2
+./start_equipment_fusion.sh
+启动日志应出现：频侦默认原始方位=north_cw -> 内部 ENU（东零逆时针）。
+如旧融合服务正在运行，先在它的启动终端正常停止，再运行上述命令；不要重复启动。

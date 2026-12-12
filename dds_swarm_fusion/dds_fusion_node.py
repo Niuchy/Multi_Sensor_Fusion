@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import signal
 import time
 
 from company_dds import CompanyDdsBus, Topics
@@ -15,16 +16,20 @@ from fusion import Fusion, evaluate
 from diagnostics import NodeDiagnostics
 from output_filter import OutputFilter
 from rf_output_filter import RFOutputFilter
+from fusion_output_recorder import FusionOutputRecorder
 
 
 class FusionDdsNode:
-    def __init__(self, bus=None, *, min_confidence=None, output_filter_path=None, rf_output_filter_path=None):
+    def __init__(self, bus=None, *, min_confidence=None, output_filter_path=None, rf_output_filter_path=None,
+                 output_recorder=None):
         self.min_confidence = float(os.environ.get("SB_FUSION_MIN_CONFIDENCE", "0.05")
                                     if min_confidence is None else min_confidence)
         if not 0 <= self.min_confidence <= 1:
             raise ValueError("SB_FUSION_MIN_CONFIDENCE must be finite and within 0–1")
         self.output_filter = OutputFilter(output_filter_path)
         self.rf_output_filter = RFOutputFilter(rf_output_filter_path)
+        # CLI main enables recording; in-memory callers/tests do not write files implicitly.
+        self.output_recorder = output_recorder
         self.bus = bus or CompanyDdsBus(source="fusion_node")
         self.sensors = {}
         self.sensors_info = {}
@@ -50,8 +55,17 @@ class FusionDdsNode:
             self.output_filter.refresh_saved()
             self.rf_output_filter.refresh_saved()
             self.diagnostics.publish(output_filter=self.output_filter.snapshot(),
-                                     rf_output_filter=self.rf_output_filter.snapshot())
+                                     rf_output_filter=self.rf_output_filter.snapshot(),
+                                     output_recording=self.recording_snapshot())
             self._last_filter_refresh = time.monotonic()
+
+    def recording_snapshot(self):
+        return self.output_recorder.snapshot() if self.output_recorder is not None else {"enabled": False}
+
+    def record_output(self, publication, tracks_msg):
+        if self.output_recorder is not None:
+            self.output_recorder.submit(publication, tick=self.last_tick, stream_id=self.stream_id,
+                source_timestamp_ms=tracks_msg.get("source_timestamp_ms", 0))
 
     def sync_fusion(self, sensors_info, area=None):
         if not sensors_info:
@@ -178,7 +192,7 @@ class FusionDdsNode:
             "origin", [120.0, 30.0, 0.0]
         )
         try:
-            self.bus.publish_official_fusion(
+            publication = self.bus.publish_official_fusion(
                 official_tracks,
                 origin=origin,
                 sensors_info=sensors_info,
@@ -186,10 +200,13 @@ class FusionDdsNode:
             )
         except Exception as exc:
             self.output_filter.published(f"{type(exc).__name__}: {exc}")
-            self.diagnostics.publish(force=True, output_filter=self.output_filter.snapshot())
+            self.diagnostics.publish(force=True, output_filter=self.output_filter.snapshot(),
+                                     output_recording=self.recording_snapshot())
             raise
         self.output_filter.published()
+        self.record_output(publication, tracks_msg)
         self.diagnostics.publish(last_processed_at=time.time(), tick=tick,
+            output_recording=self.recording_snapshot(),
             rf_output_filter=self.rf_output_filter.snapshot(),
             output_filter=self.output_filter.snapshot(), official_count=len(official_tracks),
             radar_input=len(radar_tracks), fused_count=len(fused),
@@ -205,6 +222,9 @@ class FusionDdsNode:
 
     def run(self):
         print("fusion_node: sensor tracks -> fused tracks")
+        if self.output_recorder is not None:
+            print(f"[融合结果保存] dir={self.output_recorder.directory}；标准JSON，连续1小时一个文件，无条数/大小分段限制；"
+                  "仅正式DDS发布成功的非空目标结果；后台约1秒落盘", flush=True)
         print(f"[DDS 输出过滤] config={self.output_filter.store.path} "
               f"settings={self.output_filter.settings}", flush=True)
         print(f"[RF 辅助输出] config={self.rf_output_filter.store.path} "
@@ -223,8 +243,23 @@ class FusionDdsNode:
 
 
 def main():
-    argparse.ArgumentParser().parse_args()
-    FusionDdsNode().run()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-recording-dir", help="融合输出JSON目录；默认工程/output_recordings")
+    args = parser.parse_args()
+    recorder = None
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+    previous_term = signal.signal(signal.SIGTERM, stop)
+    try:
+        if os.environ.get("SB_FUSION_OUTPUT_RECORDING", "1").lower() not in {"0", "false", "off"}:
+            recorder = FusionOutputRecorder(args.output_recording_dir)
+        FusionDdsNode(output_recorder=recorder).run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if recorder is not None:
+            recorder.close()
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 if __name__ == "__main__":

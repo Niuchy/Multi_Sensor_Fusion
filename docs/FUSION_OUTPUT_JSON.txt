@@ -1,0 +1,86 @@
+融合结果 JSON 自动保存：仅正式 DDS 上报目标（2026-12-10）
+
+保存范围：只保存经过输出过滤、且原生 FusionMultiTarget 发布接口成功返回的非空目标结果。
+不保存雷达/光电/射频输入、内部候选/待确认航迹、被过滤航迹、发送失败尝试或0目标空包。
+此处“成功”是本机 DDS 发布接口返回成功，不代表接收端已确认收到。
+0目标空包仍按原规则发 DDS，只是不写 JSON；不改变任何设备输入或 DDS 输出行为。
+
+启动方式不变：
+cd /home/kylin/code/sb_fusion_2
+./start_equipment_fusion.sh
+
+保存路径：/home/kylin/code/sb_fusion_2/output_recordings
+默认取融合节点所在工程的 output_recordings，不依赖启动命令的当前工作目录。
+Mac 工程代码使用同样的相对工程目录，不能在 Mac 自动写 Linux 绝对路径。
+目录不存在会自动建立。启动终端打印最终目录。
+
+文件名示例：fusion_20261210_153025_123456_<会话ID>_0001.json
+20261210=保存日期，153025=15时30分25秒；微秒、会话ID和分段号避免覆盖。
+日期时间来自运行设备的系统时钟，JSON recorded_at 同时保留时区偏移。
+回放旧数据时，文件名是本次保存时间；source_timestamp_ms 保留数据时间，不混为一谈。
+
+标准 JSON 对象，不是改名的 JSONL。从本文件首条录制记录起，连续1小时保存到同一个文件。
+取消原来的300帧、4MiB及按分钟分段限制，单帧也不再受原4MiB大小限制。
+例如11:14:18开始保存，在12:14:18之前均写入同一个文件；到期后的下一帧才创建新文件。
+按本机单调时钟计算已录制时长，跨整点、跨零点、校时、回放数据原始时间跳变不提前切分。
+暂停无数据时不新建空文件；进程重启后使用新会话文件，不自动接续/合并之前的文件。
+
+后台约1秒增量追加并fsync，不反复重写整个小时的文件，也不把整小时的数据留在内存中。
+每次刷新完成后文件是完整JSON；record_count位于records数组之后，其含义不变。
+追加时会短暂改写文件尾部的关闭符号；正在录制时复制/解析可能碰到不完整尾部，请重试，
+需要稳定分析时优先选已结束的小时文件，或正常停止融合后再复制当前文件。
+普通写入异常会尽力恢复上次完整JSON并重试；断电/kill -9可能留下不完整尾部，需要修复后解析。
+没有成功上报的非空融合结果时不创建文件；期间的空包和失败不会启动新文件或小时计时。
+首条非空结果启动计时后，计时连续进行，不因后续暂无目标而暂停。
+
+内容结构：
+format：sb-fusion-output-v2（此前v1存内部航迹快照，旧文件保持不动）。
+topic：FusionMultiTarget。
+scope：successful_official_dds_targets，正式 DDS 发布成功的非空目标字段。
+session_id：一次进程运行的唯一编号。
+created_at：本分段首帧的本机保存时间，包含时区。
+record_count：文件内帧数。
+file_duration_s：3600，每个文件最多覆盖连续1小时的本次录制时间。
+rotation_policy：elapsed_hour，按实际经过时长换文件，不按自然整点。
+records：各帧列表，包含：
+  seq：本次录制序号，若出现丢帧可不连续。
+  recorded_at：实际采集本帧输出快照的保存时间。
+  tick / stream_id / source_timestamp_ms：融合帧号、输入流和原始数据时刻。
+  topic：FusionMultiTarget。
+  dds_publish_status：只会是submitted，发布API成功返回，不是接收端确认。
+  target_count / targets：实际上报的目标数及目标字段（协议最多255个），不含未发送的剩余目标。
+  targets.global_id：DDS协议的8位航迹编号，不是内部融合ID；例如内部300映射为45。
+  targets.lng_e7 / lat_e7：DDS量化后的经度/纬度整数，单位1e-7度。
+  targets.alt_dm：DDS量化后的高度整数，单位分米；负高度按原发送逻辑截为0。
+  targets.pitch_cdeg / roll_cdeg / yaw_cdeg：DDS姿态角整数，单位0.01度。
+  targets.speed_cms：DDS速度整数，单位cm/s。
+  targets.fusion_type：DDS类别枚举，0无人机、1鸟、2大型目标、3车辆、4人员、5其他、255未知。
+  targets.confidence：DDS置信度整数，0–100。
+  targets.source_mask / iff：DDS来源枚举和敌我属性，沿用原发送值。
+  lng_deg / lat_deg / alt_m / pitch_deg / roll_deg / yaw_deg / speed_ms：
+    由上面的DDS整数按协议单位换算，供人阅读，不从内部ENU重新计算。
+  type_name / source_name：上述类别、来源枚举的中文解释。
+  不再保存内部ENU坐标、内部航迹ID、设备布站快照或未量化的内部GPS。
+
+字段直接取自传给原生 DDS 发布接口的同一个目标数组，不再单独推算待发送目标。
+这不是二进制DDS抓包：不记录RTPS/UDP包头，也不伪造C++封装产生的报文消息号或发送时间。
+source_timestamp_ms仍是输入数据时刻，不是DDS接收时刻。
+不修改原DDS编码、表头、发送顺序、过滤条件和站址配置。
+已有录制程序的DDS输入回放格式不同，本文件不能直接当作设备输入回放文件。
+
+诊断：/api/diagnostics 的 nodes.fusion.output_recording 显示当前文件、接受/写入/丢弃帧数、
+队列长度、file_duration_s=3600、rotation_policy=elapsed_hour和最后错误；
+skipped_empty_packets为跳过的0目标空包数，skipped_unconfirmed_packets为未获成功回执而跳过的数量。
+发送异常仍通过原有输出过滤诊断和异常日志报告，不写入此结果文件。
+诊断页“原始诊断JSON”可查看。磁盘错误也打印到终端。
+磁盘满、无权限、队列满时明确告警/计数，不中断融合发送；丢帧不保证自动补齐。
+每个进程有独立文件，旧文件不覆盖、不自动删除；需定期检查剩余空间并归档。
+正常Ctrl+C/SIGTERM退出会尝试排空队列；kill -9、断电或磁盘故障可能丢失未落盘的尾帧。
+条数/大小上限取消的是文件切分，不是无限内存缓存：后台队列和待写批次仍有容量保护，
+磁盘持续故障或长期写入跟不上输入时会告警并计数丢帧，不会因此不断新建小文件。
+
+可选设置（通常不需要）：
+SB_FUSION_OUTPUT_DIR=/其他目录 ./start_equipment_fusion.sh
+SB_FUSION_OUTPUT_RECORDING=0 ./start_equipment_fusion.sh   # 关闭本功能
+
+本次只改文件，不自动重启融合服务；Python代码变更，无需重新编译DDS原生库。

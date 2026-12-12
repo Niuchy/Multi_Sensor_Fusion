@@ -214,6 +214,48 @@ class RFPolicyTests(unittest.TestCase):
             rows,_=self.step(t,rows=[row(t,x=110,y=10)],reports=[rf(t,angle=85)])
         self.assertEqual(rows[0]['cls'],'drone')
 
+    def test_normalized_enu_is_not_converted_twice_by_panel_convention(self):
+        for convention in ('north_cw', 'east_ccw'):
+            self.policy.reset()
+            self.policy.settings['azimuth_convention'] = convention
+            for t in (1000,4000,7000):
+                m=rf(t,angle=30,azimuth_frame='enu',raw_azimuth_convention='north_cw')
+                m['az']=math.radians(60)
+                rows,_=self.step(t,rows=[row(t,x=110,y=10+100*math.sqrt(3))],reports=[m])
+            self.assertEqual(rows[0]['cls'],'drone')
+            self.assertAlmostEqual(rows[0]['rf_output']['residual_deg'],0)
+
+    def test_normalized_east_zero_is_valid_when_wire_angle_was_ninety(self):
+        for t in (1000,4000,7000):
+            m=rf(t,angle=90,azimuth_frame='enu',raw_azimuth_convention='north_cw')
+            m['az']=0.
+            rows,_=self.step(t,rows=[row(t,x=110,y=10)],reports=[m])
+        self.assertEqual(rows[0]['cls'],'drone')
+
+    def test_normalized_enu_offset_preserves_raw_clockwise_sign(self):
+        self.policy.settings.update(azimuth_convention='east_ccw',azimuth_offset_deg=5)
+        for t in (1000,4000,7000):
+            m=rf(t,angle=85,azimuth_frame='enu',raw_azimuth_convention='north_cw')
+            m['az']=math.radians(5)
+            rows,_=self.step(t,rows=[row(t,x=110,y=10)],reports=[m])
+        self.assertEqual(rows[0]['cls'],'drone')
+        self.assertAlmostEqual(rows[0]['rf_output']['residual_deg'],0)
+
+    def test_normalized_demo_ignores_legacy_north_cw_setting(self):
+        self.policy.settings['azimuth_convention']='north_cw'
+        for t in (1000,4000,7000):
+            m=rf(t,angle=30,azimuth_frame='enu',raw_azimuth_convention='east_ccw')
+            rows,_=self.step(t,rows=[row(t,x=10+100*math.sqrt(3),y=110)],reports=[m])
+        self.assertEqual(rows[0]['cls'],'drone')
+
+    def test_invalid_normalized_angle_cannot_fall_back_to_wire_angle(self):
+        for value in (None, float('nan')):
+            m=rf(1000,azimuth_frame='enu',raw_azimuth_convention='north_cw')
+            m['az']=value
+            self.policy.reset()
+            rows,_=self.step(1000,reports=[m])
+            self.assertEqual(self.policy.reports,{})
+
     def test_time_offset_is_applied_once(self):
         self.policy.settings['time_offset_ms']=-1000
         self.three(reports=[])

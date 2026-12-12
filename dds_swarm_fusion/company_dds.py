@@ -342,6 +342,14 @@ class CompanyDdsBus:
             array[i].iff = 2  # Company scenarios model incoming hostile UAVs.
 
         ptr = array if rows else None
+        # Snapshot the exact quantized/cast target array handed to the native
+        # publisher, not the internal tracks (IDs and values can differ).
+        # Only return this receipt after the native publish reports success.
+        publication = dict(
+            topic=Topics.OFFICIAL_FUSION.name, target_count=len(rows),
+            targets=[{name: int(getattr(target, name))
+                      for name, _ in CompanyFusionTargetData._fields_} for target in array],
+        )
         rc = self._native.company_dds_publish_fusion(
             Topics.OFFICIAL_FUSION.name.encode("utf-8"),
             source_address,
@@ -351,6 +359,8 @@ class CompanyDdsBus:
         )
         if rc != 0:
             raise RuntimeError(f"Official FusionMultiTarget publish failed: {rc}")
+        publication["dds_publish_status"] = "submitted"
+        return publication
 
 def _protocol_id(value) -> int:
     try:

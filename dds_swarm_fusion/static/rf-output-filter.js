@@ -21,7 +21,8 @@
     <label class="rf-switch"><input type="checkbox" role="switch" id="rf-block_unmatched"> 未确认时拦截正式 DDS（默认关闭；不会隐藏态势图和外部 WebSocket 航迹）</label>
     <p>两次命中须同一射频目标、不同报文时刻，并对应不同定位时刻。0°占位、遥控端、重复/过期报文不计；多目标方位歧义不作确认。无有效射频或站址未知时旁路。</p>
     <div class="rf-grid">${numbers.map(([key,label,min,max,step])=>`<label>${label}<input id="rf-${key}" type="number" min="${min}" max="${max}" step="${step}"></label>`).join('')}
-    <label>设备方位约定<select id="rf-azimuth_convention"><option value="east_ccw">东零、逆时针（现有链路）</option><option value="north_cw">北零、顺时针</option></select></label></div>
+    <label>旧量测原始方位约定<select id="rf-azimuth_convention"><option value="east_ccw">东零、逆时针</option><option value="north_cw">北零、顺时针</option></select></label></div>
+    <p>实装频侦在输入层按 equipment.yaml 转为 ENU（东零逆时针）。本页方位约定只用于无转换标记的旧量测；已转换的数据直接用于判定，不会再次旋转。角度补偿只影响本页输出判定，不修改跟踪器。</p>
     <p>方位/时间偏置必须经现场校准。当前输入的型号白名单与设备分类开关来自 configs/rf_devices.yaml（启动读取）；输出阈值保存在 configs/rf_output_filter.yaml。未知/遥控端/截断型号不修正类别。旧内核射频分类只作为证据，不能绕过本面板开关及3点/2次命中。修改参数后重新积累证据。</p>
     <p id="rf-edit"></p><div class="rf-actions"><button id="rf-apply">应用到当前运行</button><button id="rf-save">保存配置并应用</button><button id="rf-restore">载入已保存值</button><button id="rf-refresh">刷新生效值</button></div>
     <p id="rf-counts">等待输出批次</p><p>这里是射频判定；最终 DDS 是否放行请看 F 编号旁标注或“DDS 输出过滤”面板。原点数/速度/高度过滤仍仅前9秒生效；射频按滚动窗口持续判定。</p>

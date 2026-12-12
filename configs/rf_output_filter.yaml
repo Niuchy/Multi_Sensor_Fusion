@@ -9,7 +9,7 @@ time_tolerance_ms: 1200  # 无有效插值时最近定位点的最大时间差
 history_s: 12  # 滚动证据窗口；与原有输出过滤的前9秒无关
 max_position_gap_s: 4  # 最长位置插值间隔，适配约3秒雷达扫描
 offline_s: 5  # 无新的有效RF报文超过5秒旁路；不是永久过滤
-azimuth_convention: east_ccw  # 沿用现有RF输入语义“东零逆时针”；若现场协议北零顺时针须改north_cw
+azimuth_convention: north_cw  # 2026-12-11：仅用于无 ENU 标记的旧量测；新输入已转换，输出过滤直接使用 az，不重复转换。
 azimuth_offset_deg: 0  # 加在原设备方位上的偏置；未校准不猜测
 time_offset_ms: 0  # 校正时刻=设备报文时刻+此值；未校准不猜测
 min_model_confidence: 0.5  # 模型字段的最低协议置信度，不是定位/分类准确率

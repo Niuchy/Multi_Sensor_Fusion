@@ -4,6 +4,8 @@
 
 # Local environment / runtime
 .rk3588-env/
+# Runtime fusion JSON archives are not source code.
+/output_recordings/
 *.log
 *.pid
 

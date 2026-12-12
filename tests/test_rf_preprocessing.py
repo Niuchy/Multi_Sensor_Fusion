@@ -87,17 +87,68 @@ class RfPreprocessingTests(unittest.TestCase):
             self.assertEqual(self.flush()["measurements"]["rf_df_4001"]["meas"], [])
         self.assertEqual(self.node.rf_zero_azimuth_filtered, 2)
 
-    def test_small_and_other_nonzero_angles_keep_existing_convention(self):
-        for i, angle in enumerate([0.01, 0.02, 52.0, 90.0, 180.0, 286.0, 359.99]):
+    def test_equipment_nonzero_angles_convert_north_cw_to_enu(self):
+        for i, angle in enumerate([0.01, 0.02, 30.0, 52.0, 90.0, 180.0, 270.0, 286.0, 359.99, 360.]):
             with self.subTest(angle=angle):
                 self.ingest(report(1000 + i, angle))
                 raw = self.flush()
                 m = raw["measurements"]["rf_df_4001"]["meas"][0]
                 self.assertTrue(m["angle_valid"])
                 self.assertTrue(m["fresh"])
-                self.assertAlmostEqual(m["az"], (math.radians(angle) + math.pi) % (2 * math.pi) - math.pi)
+                self.assertAlmostEqual(m["az"], (math.radians(90-angle) + math.pi) % (2 * math.pi) - math.pi)
+                self.assertEqual(m["raw_azimuth_deg"], angle)
+                self.assertEqual(m["raw_azimuth_convention"], "north_cw")
+                self.assertEqual(m["azimuth_frame"], "enu")
                 self.assertIn("rf_df_4001", raw["updated_sensors"])
         self.assertEqual(self.node.rf_zero_azimuth_filtered, 0)
+
+    def test_original_demo_retains_east_counterclockwise_input(self):
+        demo = CompanyInputNode(ROOT / "anti-drone-pkg/config/scenarios/multi_target.yaml", bus=MemoryBus())
+        _, m = demo._esm(report(angle=30))
+        self.assertAlmostEqual(m["az"], math.radians(30))
+        self.assertEqual(m["raw_azimuth_convention"], "east_ccw")
+        self.assertEqual(m["azimuth_frame"], "enu")
+
+    def test_per_device_convention_does_not_change_other_devices(self):
+        setattr(self.node.config.esm.devices, "4002", SimpleNamespace(
+            processing=SimpleNamespace(calibration=SimpleNamespace(azimuth_convention="east_ccw"))))
+        _, live = self.node._esm(report(angle=30))
+        _, demo = self.node._esm(report(angle=30, device_id=4002))
+        self.assertAlmostEqual(live["az"], math.radians(60))
+        self.assertAlmostEqual(demo["az"], math.radians(30))
+
+    def test_invalid_rf_convention_is_rejected(self):
+        self.node.config.esm.processing.calibration.azimuth_convention = "guess"
+        with self.assertRaisesRegex(ValueError, "RF azimuth_convention"):
+            self.node._esm(report(angle=30))
+
+    def test_nonsymmetric_bearing_agrees_through_input_tracker_fusion_and_output(self):
+        # 45 degrees conceals a missing/double 90-angle conversion: use 30.
+        x, y = 500., 500.*math.sqrt(3)
+        lng, lat, alt = self.node.origin
+        self.node.azimuth_convention = "north_cw"
+        self.fusion.output_filter.settings["enabled"] = False
+        # Even a legacy output-panel value must not reinterpret tagged ENU.
+        self.fusion.rf_output_filter.settings["azimuth_convention"] = "east_ccw"
+        for stamp in (1000, 4000, 7000):
+            self.node.ingest(0x1A01, stamp, radar_report(timestamp=stamp, fresh=True,
+                azimuth_deg=30, range_m=1000, lng_deg=lng+x/self.node.converter.meters_per_deg_lng,
+                lat_deg=lat+y/self.node.converter.METERS_PER_DEG_LAT, alt_m=alt+100))
+            self.ingest(report(stamp, angle=30, target_id=231,
+                               brand_model="Dji_Mavic3_T/Dji_Air3", confidence=89, sn="known"))
+            frame = self.advance()
+        m = frame["sensors_raw"]["rf_df_4001"]["meas"][0]
+        self.assertAlmostEqual(m["az"], math.radians(60))
+        bearing = self.bus.messages[Topics.SENSOR_TRACKS.name]["bearing_tracks"]["rf_df_4001"][0]
+        self.assertAlmostEqual(bearing["az"], math.radians(60))
+        self.assertEqual(len(frame["fused"]), 1)
+        row = frame["fused"][0]
+        self.assertEqual(row["cls"], "drone")
+        self.assertEqual(row["class_basis"], "rf_output_evidence")
+        self.assertAlmostEqual(row["rf_output"]["residual_deg"], 0, places=5)
+        self.assertEqual(row["rf_output"]["hits"], 3)
+        self.assertAlmostEqual(row["x"], x, places=4)
+        self.assertAlmostEqual(row["y"], y, places=4)
 
     def test_mixed_targets_same_batch_keep_valid_reports_in_either_order(self):
         for i, order in enumerate([(0, 52), (52, 0)]):

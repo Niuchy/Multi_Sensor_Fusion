@@ -21,7 +21,8 @@ HEADER = """# 射频辅助输出判定：只补充雷达未知类别；默认不
 # 独立于原有前9秒点数/速度/高度过滤；本模块按滚动时间窗重新判定、可恢复。
 # 两次命中须来自同一射频目标、不同报文时刻和不同定位时刻；歧义不认定。
 # angle_gate_deg 为辅助判定门限，不修改 BearingTracker 的 2.5° 单源门限。
-# east_ccw 沿用当前输入链路：东零逆时针；north_cw=北零顺时针，须现场核实后切换。
+# 方位约定仅用于没有 ENU 标记的旧原始量测；新输入以 azimuth_frame=enu 为准，不重复转换。
+# 实装输入转换由 equipment.yaml 的 sensors.esm.processing.calibration.azimuth_convention 控制。
 # corrected_time = reported_time + time_offset_ms；角偏置加在原始设备角上。
 # 站址未知/无有效射频/离线时旁路，不以无证据判非无人机。0°占位和遥控端排除。
 # 型号只按设备号下完整名称精确匹配；不是飞行器身份确认或分类准确率承诺。
@@ -143,9 +144,20 @@ class RFOutputFilter(OutputFilter):
                         or invalid_model):
                     self.reports.pop(key, None)
                     continue
-                angle = raw + s["azimuth_offset_deg"]
-                if s["azimuth_convention"] == "north_cw":
-                    angle = 90 - angle
+                if m.get("azimuth_frame") == "enu":
+                    normalized = finite(m.get("az"))
+                    convention = m.get("raw_azimuth_convention")
+                    if normalized is None or convention not in {"north_cw", "east_ccw"}:
+                        self.reports.pop(key, None)
+                        continue
+                    # The tracker/UI already use this ENU angle. A legacy UI
+                    # convention setting must not convert or reinterpret it.
+                    sign = -1 if convention == "north_cw" else 1
+                    angle = math.degrees(normalized) + sign*s["azimuth_offset_deg"]
+                else:
+                    angle = raw + s["azimuth_offset_deg"]
+                    if s["azimuth_convention"] == "north_cw":
+                        angle = 90 - angle
                 confidence = finite(m.get("confidence"))
                 device = str(info.get("device_id") or sid.rsplit("_", 1)[-1])
                 allowed = {v.casefold() for v in s["drone_models_by_device"].get(device, [])}
