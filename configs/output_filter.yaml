@@ -1,10 +1,11 @@
 # 正式 FusionMultiTarget 发布过滤；不删内部航迹，不改变外部 WebSocket。
-# 四项阈值均仅在融合航迹建立后的 [0,9) 秒内生效，满9秒不再因这四项拦截。
+# 四项常规阈值仅检查航迹建立后的 [0,9) 秒。点数不足的雷达滑行另由独立保护开关控制。
 # true=开启，false=关闭；各项独立，总开关关闭后全部跳过（原有融合输出条件保留）。
 # 网页“应用到当前运行”不写盘；“保存配置并应用”同时更新开关和阈值，保存前自动备份。
 enabled: true
 points_enabled: true
-min_points: 2  # 新定位更新次数；预测、重复报文、单站纯测向不计数。
+min_points: 3  # 独立定位时刻。预测、重复报文和单站测向不计数。
+block_unconfirmed_coasting: true  # 满 9 秒仍凑不够点数的滑行航迹不靠预测过关，关闭点数过滤时同步旁路。
 min_speed_enabled: true
 min_speed_mps: 1.0  # 水平速度 m/s，等于边界可通过。
 max_speed_enabled: true

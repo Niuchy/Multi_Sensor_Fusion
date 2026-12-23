@@ -9,6 +9,8 @@
   ];
   const reasons = {
     existing_output_gate:'原有融合输出条件未通过',too_few_points:'有效定位点数不足',
+    coasting_unconfirmed:'满 9 秒仍缺少有效定位点，滑行保护已拦截',
+    rf_position_conflict:'雷达航迹与已关联频侦目标的位置持续冲突',
     points_unavailable:'有效点数未知',speed_unavailable:'速度缺失或无效',
     speed_below_min:'低于最低速度',speed_above_max:'超过最高速度',
     radar_station_unavailable:'参考雷达站址未知',height_unavailable:'目标高度未知',
@@ -27,6 +29,7 @@
     <div id="of-runtime" class="of-help"></div>
     <div id="of-policy" class="of-banner">等待融合节点确认过滤生效时段…</div>
     <label><input id="of-enabled" type="checkbox"> 启用 DDS 输出过滤（关闭后仍保留原有融合输出条件）</label>
+    <label><input id="of-block_unconfirmed_coasting" type="checkbox"> 滑行保护（满 9 秒后，继续拦截定位点数不足且没有新定位的雷达航迹。需开启点数过滤）</label>
     <p class="of-help">下面四项可独立开启或关闭。按钮表示待应用的选择；点击“应用到当前运行”临时生效，或点击“保存配置并应用”同时保存开关和阈值，下次启动从配置读取。</p>
     <div class="of-grid">${rules.map(([flag,key,title,unit,min,max,step,rangeMax])=>`
       <section class="of-rule"><div class="of-rule-head"><span id="of-title-${flag}">${title}</span>
@@ -62,6 +65,8 @@
     el('restore').disabled=!latest?.state?.saved_settings||busy||!!pending;
     el('refresh').disabled=busy;
     el('enabled').disabled=el('reference').disabled=locked;
+    el('block_unconfirmed_coasting').disabled=locked||!el('enabled').checked||!checked('points_enabled')||
+      typeof latest?.state?.settings?.block_unconfirmed_coasting!=='boolean';
     for(const [flag,key] of rules){
       const on=checked(flag),s=latest?.state;
       el(flag).disabled=locked;
@@ -78,6 +83,7 @@
   }
   function fill(s){
     el('enabled').checked=s.enabled; el('reference').value=s.reference_radar_id;
+    el('block_unconfirmed_coasting').checked=!!s.block_unconfirmed_coasting;
     for(const [flag,key,,,,,,rangeMax]of rules){
       setChecked(flag,s[flag]);el(key).value=s[key];
       el('range-'+key).max=Math.max(rangeMax,s[key]);el('range-'+key).value=s[key];
@@ -86,6 +92,8 @@
   }
   function read(){
     const s={enabled:el('enabled').checked,reference_radar_id:el('reference').value.trim()};
+    if(typeof latest.state.settings.block_unconfirmed_coasting==='boolean')
+      s.block_unconfirmed_coasting=el('block_unconfirmed_coasting').checked;
     for(const [flag,key,title,,min,max]of rules){
       const field=el(key),v=Number(field.value);
       if(!field.value.trim()||!Number.isFinite(v)||v<min||v>max||(key==='min_points'&&!Number.isInteger(v)))throw Error(`${title}输入无效，允许 ${min}～${max}`);
@@ -116,7 +124,7 @@
     const s=data.state;
     if(s){
       const initialOnly=s.filter_window_policy==='track_initial'&&s.filter_window_s===9;
-      el('policy').textContent=initialOnly?'生效时段：点数、最低速度、最高速度、相对雷达高度，仅在融合航迹建立后的前 9 秒检查；满 9 秒后不再因这四项拦截。原有融合输出条件仍保留。低速、低空的非无人机航迹存续满 9 秒后也可能输出。':'当前融合节点仍为旧版全程过滤；新规则需重启融合服务后生效，不能只刷新网页。';
+      el('policy').textContent=initialOnly?'点数、速度上下限和相对雷达高度检查前 9 秒。满 9 秒后滑行保护'+(s.settings.enabled&&s.settings.points_enabled&&s.settings.block_unconfirmed_coasting?'开启':'关闭')+'。原有融合输出条件仍保留。':'当前融合节点仍为旧版全程过滤，新规则需重启融合服务后生效。';
       el('policy').classList.toggle('of-warn',!initialOnly);
       el('runtime').textContent=`运行版本 ${s.revision}｜${s.unsaved?'临时值，未保存':'与保存值一致'}｜${s.config_path}\n当前生效：${summary(s.settings)}`;
       if(!dirty&&!busy&&!pending){fill(s.settings);baseline={instance_id:s.instance_id,revision:s.revision,saved_hash:s.saved_hash};}
@@ -162,6 +170,7 @@
     el(flag).addEventListener('click',()=>{if(!el(flag).disabled){setChecked(flag,!checked(flag));editing();buttons();}});
   }
   el('enabled').addEventListener('change',()=>{editing();buttons();});el('reference').addEventListener('input',editing);
+  el('block_unconfirmed_coasting').addEventListener('change',editing);
   el('view').addEventListener('change',rows);
   el('apply').addEventListener('click',()=>apply(false));el('save').addEventListener('click',()=>apply(true));
   el('restore').addEventListener('click',()=>{if(latest?.state){fill(latest.state.saved_settings);baseline={instance_id:latest.state.instance_id,revision:latest.state.revision,saved_hash:latest.state.saved_hash};editing();say('已载入磁盘保存值，点击“应用到当前运行”后生效。');}});

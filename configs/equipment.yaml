@@ -51,6 +51,8 @@ sensors:  # 2026-11-14 修正：顶层设备配置，与 coordinates / equipment
     processing:
       calibration:
         azimuth_convention: north_cw  # 2026-12-11：实装频侦北零顺时针；输入层按 90°-原角转为内部 ENU，原始角保留诊断。
+      fusion:
+        bearing_update_enabled: false  # 实装默认关闭频侦测向对已有航迹位置、速度的直接更新，保留关联、类别辅助和未确认拦截。true 恢复原更新方式。
   acoustic:
     # 类型级备用站址：借用雷达站址，非声设备实测 GPS；未列明设备号时使用此值，须现场核对。
     # 有效报文自身 GPS 始终优先；否则先查 devices.<设备号>，再回退到类型级 position。

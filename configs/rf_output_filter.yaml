@@ -1,7 +1,7 @@
 # 射频辅助输出判定；启动读取，界面“保存配置并应用”原子写入并备份。
-# 只影响正式 DDS 输出资格及未知类别补充；不改 Kalman、2.5° 单源接续、DDS 协议。
+# 只影响正式 DDS 输出资格及类别复核，不改 Kalman、2.5° 单源接续和 DDS 协议。
 enabled: true  # 默认开启辅助判定/类别优化
-block_unmatched: false  # 默认关闭“未命中拦截”；无命中仍按原输出规则处理
+block_unmatched: true  # 默认开启“未确认时拦截正式 DDS”，无可用射频时旁路
 min_position_updates: 3  # 累计至少3次不同观测时刻的真实定位更新；配置应用后重新积累
 min_hits: 2  # 同一RF目标至少2份新报文，且对应不同定位时刻
 angle_gate_deg: 6.5  # 辅助方位判定初始门限，非实测精度；需回放调参
@@ -13,6 +13,9 @@ azimuth_convention: north_cw  # 2026-12-11：仅用于无 ENU 标记的旧量测
 azimuth_offset_deg: 0  # 加在原设备方位上的偏置；未校准不猜测
 time_offset_ms: 0  # 校正时刻=设备报文时刻+此值；未校准不猜测
 min_model_confidence: 0.5  # 模型字段的最低协议置信度，不是定位/分类准确率
+rid_position_enabled: true  # 仅核对已准入 RID 的目标经纬度，不用遥控器坐标，不单独建轨。
+rid_position_gate_m: 75  # 水平关联上限，预留报告延迟和定位误差。拦截模式下连续两份位置冲突才否决已关联航迹。
+provisional_eo_large_sources: ["eo_1112"]  # 仅该光电独自报告“大型目标”时允许重复 RID 位置证据复核。设 [] 可关闭。
 drone_models_by_device:  # 只接受已核对的完整飞行器型号；不以包含DJI等关键字判别
   "4001":  # 来自11月13日历史日志；型号候选串仅支持无人机大类
     - Dji_Mavic3_T/Dji_Air3
@@ -23,5 +26,7 @@ drone_models_by_device:  # 只接受已核对的完整飞行器型号；不以�
     - Mavic_2/Phantom4_Pro_V2.0/M300
     - Dji_Mavic_3/Dji_Air_2s
     - Dji_Avata
-# 0°占位、遥控端、ID=0、过期/重复报文不作证据；站址未知或RF不可用时旁路。
+    - Matrice 4T
+    - Matrice 4E
+# 排除 0° 占位、遥控端、无有效序列号的 ID=0、过期和重复报文。站址未知或 RF 不可用时旁路。
 # 角度匹配不代表唯一目标身份；同方位多航迹或多RF身份歧义不作类别修正。

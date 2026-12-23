@@ -2,10 +2,13 @@
 import math
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "dds_swarm_fusion"))
@@ -104,10 +107,40 @@ class RfPreprocessingTests(unittest.TestCase):
 
     def test_original_demo_retains_east_counterclockwise_input(self):
         demo = CompanyInputNode(ROOT / "anti-drone-pkg/config/scenarios/multi_target.yaml", bus=MemoryBus())
-        _, m = demo._esm(report(angle=30))
+        sid, m = demo._esm(report(angle=30))
+        self.assertIs(demo.sensors_info[sid]["rf_bearing_update_enabled"], True)
         self.assertAlmostEqual(m["az"], math.radians(30))
         self.assertEqual(m["raw_azimuth_convention"], "east_ccw")
         self.assertEqual(m["azimuth_frame"], "enu")
+
+    def test_rf_motion_policy_follows_first_frame_and_dynamic_devices(self):
+        profile = yaml.safe_load((ROOT / "configs/equipment.yaml").read_text(encoding="utf-8"))
+        esm = profile["sensors"]["esm"]
+        esm["devices"] = {"4002": {"position": list(esm["position"]),
+                                   "processing": {"fusion": {"bearing_update_enabled": True}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "equipment.yaml"
+            path.write_text(yaml.safe_dump(profile), encoding="utf-8")
+            self.node = CompanyInputNode(path, bus=self.bus, radar_input_mode="device_tracks")
+        self.ingest(report(1000, angle=30))
+        self.advance()
+        core = self.fusion.fusion
+        self.assertEqual(core.rf_bearing_update_enabled, {"rf_df_4001": False})
+        self.ingest(report(1500, angle=31, device_id=4002))
+        self.advance()
+        self.assertEqual(core.rf_bearing_update_enabled, {"rf_df_4001": False, "rf_df_4002": True})
+        self.fusion.sync_fusion({"rf_df_4002": self.node.sensors_info["rf_df_4002"]})
+        self.assertEqual(core.rf_bearing_update_enabled, {"rf_df_4002": True})
+        self.fusion.sync_fusion(self.node.sensors_info)
+        self.assertIs(core.rf_bearing_update_enabled["rf_df_4001"], False)
+
+    def test_old_equipment_defaults_off_and_string_false_is_rejected(self):
+        del self.node.config.esm.processing.fusion
+        sid, _ = self.node._esm(report(angle=30))
+        self.assertIs(self.node.sensors_info[sid]["rf_bearing_update_enabled"], False)
+        self.node.config.esm.processing.fusion = SimpleNamespace(bearing_update_enabled="false")
+        with self.assertRaisesRegex(ValueError, "bearing_update_enabled"):
+            self.node._esm(report(angle=30))
 
     def test_per_device_convention_does_not_change_other_devices(self):
         setattr(self.node.config.esm.devices, "4002", SimpleNamespace(

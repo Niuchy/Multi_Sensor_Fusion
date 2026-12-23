@@ -62,5 +62,19 @@ async function render(snapshot) {
   }}});
   assert(!e.samples.innerHTML.includes('0° 占位'));
   assert(e.samples.innerHTML.includes('57.30°'));
+  const rid = {sensor_id:'rf_df_4001',track_id:281474976710669,raw_track_id:0,
+    model:'Matrice 4T<script>',raw_confidence:0,rid_target_xy:[305,12.4],
+    rf_classification:{reason:'unscored_rid_model'}};
+  e = await render({gateway:{},server_time:1000,nodes:{input:{samples:[rid]}}});
+  assert(e.samples.innerHTML.includes('内部目标 281474976710669'));
+  assert(e.samples.innerHTML.includes('设备原始目标号</dt><dd>0'));
+  assert(e.samples.innerHTML.includes('Matrice 4T&lt;script&gt;'));
+  assert(e.samples.innerHTML.includes('305.0 / 12.4 m'));
+  assert(e.samples.innerHTML.includes('0（未评分，须关联复核）'));
+  e = await render({gateway:{},server_time:1000,nodes:{input:{rf_invalid_azimuth_filtered:2,
+    samples:[{...rid,rid_target_xy:null,quality_reasons:['rf_invalid_azimuth']}]}}});
+  assert(e.notice.textContent.includes('射频无效方位已过滤 2 条'));
+  assert(e.samples.innerHTML.includes('方位无效 · 无测向量测'));
+  assert(e.samples.innerHTML.includes('无可复核位置'));
   console.log('debug UI smoke: OK (empty, EO, bindings, quality, geometry, device GPS sources, RF placeholders, escaping)');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>设备接入诊断 · SB Fusion</title>
   <link rel="stylesheet" href="/debug.css">
-  <script src="/debug.js" defer></script>
+  <script src="/debug.js?v=20261222-rid" defer></script>
 </head>
 <body>
 <header><div><span class="eyebrow">SB FUSION / LIVE DIAGNOSTICS</span><h1>设备接入诊断</h1></div>
@@ -35,8 +35,10 @@
     <div class="table-wrap history"><table><thead><tr><th>本机接收时间</th><th>设备 / 目标</th><th>源时间戳（ms）</th><th>同目标间隔</th><th>距离 / 方位</th><th>数据标记</th></tr></thead><tbody id="history"></tbody></table></div>
   </section>
   <details class="panel"><summary>原始诊断 JSON / 最近报文头（十六进制）</summary><pre id="raw"></pre></details>
-  <footer>仅查看数据；“暂停显示”不会暂停雷达接收或融合处理。<span id="updated"></span></footer>
+  <footer>“暂停显示”只暂停诊断刷新。应用过滤设置会改变输出判定。<span id="updated"></span></footer>
 </main>
 <link rel="stylesheet" href="/output-filter.css?v=20261124-switches1">
-<script defer src="/output-filter.js?v=20261202-rf1"></script>
+<script defer src="/output-filter.js?v=20261221-rid"></script>
+<link rel="stylesheet" href="/rf-output-filter.css?v=20261202-rf1">
+<script defer src="/rf-output-filter.js?v=20261221-rid"></script>
 </body></html>

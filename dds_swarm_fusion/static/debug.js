@@ -5,7 +5,8 @@
   const pill = (text, cls='') => `<span class="pill ${cls}">${esc(text)}</span>`;
   const empty = (n, text) => `<tr><td colspan="${n}" class="empty">${esc(text)}</td></tr>`;
   const rfPlaceholder = s => s.sensor_id?.startsWith('rf_df_') && s.quality_reasons?.includes('rf_zero_azimuth_placeholder');
-  const sampleLabel = s => rfPlaceholder(s) ? '0° 占位 · 无测向量测' : s.extrap_flag===undefined ? '设备报告' : s.extrap_flag ? '真实点' : '外推点';
+  const rfInvalid = s => s.sensor_id?.startsWith('rf_df_') && s.quality_reasons?.includes('rf_invalid_azimuth');
+  const sampleLabel = s => rfPlaceholder(s) ? '0° 占位 · 无测向量测' : rfInvalid(s) ? '方位无效 · 无测向量测' : s.extrap_flag===undefined ? '设备报告' : s.extrap_flag ? '真实点' : '外推点';
   let paused = false, lastSnapshot = null;
   $('pause').onclick = () => {paused = !paused; $('pause').textContent = paused ? '继续显示' : '暂停显示';};
   function render(d) {
@@ -26,7 +27,8 @@
     if (samples.some(s=>s.extrap_flag === 0)) messages.push('雷达报告 tag=0：设备外推点。按低置信度滑行显示与推送；不累计真实量测命中。请与设备端核对标记定义。');
     if (input.last_data_received_at && d.server_time-input.last_data_received_at>4) messages.push(`设备数据已 ${number(d.server_time-input.last_data_received_at)} 秒未更新；界面保留最近收到的记录。`);
     if ((input.dropped_old||0)+(input.duplicates||0)) messages.push(`已丢弃乱序 ${input.dropped_old||0} 条、重复 ${input.duplicates||0} 条。`);
-    if (input.rf_zero_azimuth_filtered) messages.push(`射频 0° 占位已过滤 ${input.rf_zero_azimuth_filtered} 条：仅保留接收记录，不画测向线、不参与跟踪与融合；非零方位仍正常处理。`);
+    if (input.rf_zero_azimuth_filtered) messages.push(`射频 0° 占位已过滤 ${input.rf_zero_azimuth_filtered} 条：仅保留接收记录，不画测向线、不参与跟踪与融合。`);
+    if (input.rf_invalid_azimuth_filtered) messages.push(`射频无效方位已过滤 ${input.rf_invalid_azimuth_filtered} 条。`);
     $('notice').textContent = messages.join(' ') || '接收与处理链路有有效心跳。下方数据会随设备报告更新。';
     $('notice').classList.toggle('good', !messages.length);
     $('topics').innerHTML = ['RadarTarget','EOTarget','ESMTarget','AcousticTarget'].map(name=>{
@@ -57,7 +59,17 @@
     if ($('eo-geometry')) $('eo-geometry').textContent = (fusion.geometry_events||[]).slice(-5).map(e=>`源时刻 ${e.timestamp_ms ?? '—'} · ${e.devices.join(' + ')}：${reasons[e.reason]||e.reason}`).join('；') || `方向记录 ${(fusion.direction_tracks||[]).length} 条，双站待确认 ${(fusion.eo_pending||[]).length} 组。交汇需独立站址、有效标定和近同时刻观测。`;
     $('samples').innerHTML = samples.length ? samples.map(s=>{
       const fields = [['源时间戳',s.timestamp_ms],['同目标间隔',number(s.interval_s,3)+' s'],['距本机接收',number(d.server_time-s.received_at)+' s'],['采用距离',number(s.r)+' m'],['报文原始距离',number(s.raw_range_m ?? s.r)+' m'],['原始方位',number(s.raw_azimuth_deg ?? s.azimuth_deg ?? (s.az==null?null:s.az*180/Math.PI),2)+'°'],['东 / 北',number(s.x)+' / '+number(s.y)],['经度 / 纬度',number(s.lng_deg,7)+' / '+number(s.lat_deg,7)],['海拔',number(s.alt_m)+' m'],['报文速度 / 航向',number(s.speed)+' m/s / '+number(s.course_deg)+'°']];
-      return `<div class="sample"><div class="sample-title"><span>${esc(s.sensor_id)} · 目标 ${esc(s.track_id)}</span>${pill(sampleLabel(s),rfPlaceholder(s)?'warn':s.extrap_flag===undefined?'':s.extrap_flag?'ok':'warn')}</div><dl>${fields.map(([k,v])=>`<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl></div>`;
+      if (s.sensor_id?.startsWith('rf_df_') && s.raw_track_id !== undefined) {
+        const fix = s.rid_target_xy;
+        const score = s.rf_classification?.reason === 'unscored_rid_model'
+          ? '0（未评分，须关联复核）' : number(s.raw_confidence ?? s.confidence,2);
+        fields.push(['设备原始目标号',s.raw_track_id],['频侦型号',s.model],['原始评分（0～1）',score]);
+        if (s.raw_track_id === 0) {
+          fields.push(['RID 目标东 / 北',Array.isArray(fix) && fix.length===2
+            ? number(fix[0])+' / '+number(fix[1])+' m' : '无可复核位置']);
+        }
+      }
+      return `<div class="sample"><div class="sample-title"><span>${esc(s.sensor_id)} · ${s.raw_track_id===0 && s.sensor_id?.startsWith('rf_df_') && s.track_id?'内部目标':'目标'} ${esc(s.track_id)}</span>${pill(sampleLabel(s),rfPlaceholder(s)||rfInvalid(s)?'warn':s.extrap_flag===undefined?'':s.extrap_flag?'ok':'warn')}</div><dl>${fields.map(([k,v])=>`<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl></div>`;
     }).join('') : '<p class="empty">等待可解析的设备目标数据</p>';
     $('tracking-note').textContent = radio.map(t=>t.reason).filter(Boolean).join(' · ') || '等待雷达输入';
     $('tracks').innerHTML = (fusion.tracks||[]).map(t=>`<tr><td>${esc(t.id)} / ${esc(t.source_track_id)}</td><td>${esc((t.sensor_ids||[]).join(', '))}</td><td>${pill(t.localization_mode==='bearing_geometry'?'双站角度支撑':t.localization_mode==='predicted_position'?'位置预测':t.is_coasting||t.age_ticks>0?'滑行 / 外推':'位置更新',t.localization_mode==='predicted_position'||t.is_coasting?'warn':'ok')}<br>位置龄期 ${number(t.position_age_s)} s</td><td>${number(t.x)} / ${number(t.y)} / ${number(t.z)}</td><td>${number(t.conf,3)}</td><td>${esc(t.report_timestamp_ms)}</td><td>${esc(t.last_measurement_ms ?? '—')}</td></tr>`).join('') || empty(7,'暂无输出；先检查接收、解析与航迹确认状态');

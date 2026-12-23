@@ -62,24 +62,29 @@ class RFPolicyTests(unittest.TestCase):
             expected_revision=self.policy.revision, expected_saved_hash=self.policy.saved_hash,
             settings={**self.policy.settings, **settings},save=False)
 
-    def test_defaults_class_only_and_three_real_positions(self):
+    def test_missing_block_setting_defaults_to_enabled(self):
+        self.path.write_text("enabled: true\n")
+        policy = RFOutputFilter(self.path)
+        self.assertTrue(policy.settings["block_unmatched"])
+
+    def test_defaults_block_until_three_real_positions(self):
         for t in (1000,4000):
             rows, blocked = self.step(t)
-            self.assertEqual(blocked,{})
+            self.assertEqual(blocked, {1: ["rf_output_unconfirmed"]})
             self.assertEqual(rows[0]["cls"],"unknown")
         rows, blocked = self.step(7000)
         self.assertEqual(rows[0]["cls"],"drone")
         self.assertEqual(rows[0]["rf_output"]["hits"],3)
         self.assertFalse(blocked)
 
-    def test_default_no_match_does_not_block(self):
+    def test_explicit_class_only_no_match_does_not_block(self):
+        self.policy.settings["block_unmatched"] = False
         self.three(reports=[])
         rows, blocked=self.step(8000,reports=[rf(8000,angle=130)])
         self.assertEqual(rows[0]["cls"],"unknown")
         self.assertEqual(blocked,{})
 
-    def test_hard_block_and_recovery_after_nine_seconds(self):
-        self.policy.settings["block_unmatched"]=True
+    def test_default_block_and_recovery_after_nine_seconds(self):
         self.three(reports=[])
         rows, blocked=self.step(8000,reports=[rf(8000,angle=130)])
         self.assertIn(1,blocked)  # age=100: independent of original nine-second policy
@@ -90,7 +95,6 @@ class RFPolicyTests(unittest.TestCase):
         self.assertEqual(rows[0]["cls"],"drone")
 
     def test_no_rf_and_offline_bypass_not_sticky_received_flag(self):
-        self.policy.settings["block_unmatched"]=True
         rows, blocked=self.three(reports=[])
         self.assertEqual(rows[0]["rf_output"]["state"],"bypass_no_usable_rf")
         self.assertFalse(blocked)
@@ -273,22 +277,22 @@ class RFPolicyTests(unittest.TestCase):
 
     def test_apply_save_cas_backup_and_reload(self):
         self.three()
-        cmd=self.command(block_unmatched=True);cmd['save']=True
+        cmd=self.command(block_unmatched=False);cmd['save']=True
         self.policy.command(cmd)
         self.assertTrue(self.policy.last_command['ok'])
         self.assertEqual(len(self.policy.positions),0)
-        self.assertTrue(RFOutputFilter(self.path).settings['block_unmatched'])
+        self.assertFalse(RFOutputFilter(self.path).settings['block_unmatched'])
         self.assertTrue(Path(self.policy.last_command['backup_path']).exists())
         stale={**cmd,'request_id':uuid.uuid4().hex}
         self.policy.command(stale)
         self.assertFalse(self.policy.last_command['ok'])
 
     def test_write_error_leaves_runtime_unchanged(self):
-        cmd=self.command(block_unmatched=True);cmd['save']=True
+        cmd=self.command(block_unmatched=False);cmd['save']=True
         with patch.object(self.policy.store,'save',side_effect=PermissionError('readonly')):
             self.policy.command(cmd)
         self.assertFalse(self.policy.last_command['ok'])
-        self.assertFalse(self.policy.settings['block_unmatched'])
+        self.assertTrue(self.policy.settings['block_unmatched'])
 
     def test_combines_original_gate_without_changing_track_lists(self):
         path=Path(self.tmp.name)/'output.yaml'
@@ -334,12 +338,15 @@ class RFPolicyTests(unittest.TestCase):
         update();bus.on_write=dispatch
         app=FastAPI();install_output_filter_api(app,gateway,name='rf_output_filter',route='/api/rf-output-filter',validator=validate)
         client=AsgiClient(app);state=client.get('/api/rf-output-filter').json()
-        payload=self.command(block_unmatched=True);payload['save']=True
+        payload=self.command(block_unmatched=True, rid_position_enabled=True,
+                             rid_position_gate_m=68., provisional_eo_large_sources=["eo_1112"])
+        payload['save']=True
         self.assertEqual(client.post('/api/rf-output-filter/apply',json=payload).status_code,403)
         response=client.post('/api/rf-output-filter/apply',json=payload,headers={'X-Output-Filter-Token':state['token']})
         self.assertEqual(response.status_code,200)
         self.assertTrue(response.json()['result']['saved'])
-        self.assertTrue(RFOutputFilter(self.path).settings['block_unmatched'])
+        self.assertEqual(RFOutputFilter(self.path).settings, payload['settings'])
+        self.assertEqual(response.json()['state']['settings'], payload['settings'])
 
 
 if __name__=='__main__':

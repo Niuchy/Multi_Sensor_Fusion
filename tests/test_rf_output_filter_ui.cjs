@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const script = fs.readFileSync(path.join(__dirname, '../dds_swarm_fusion/static/rf-output-filter.js'), 'utf8');
-const defaults = {enabled:true,block_unmatched:false,min_position_updates:3,min_hits:2,
+const defaults = {enabled:true,block_unmatched:true,min_position_updates:3,min_hits:2,
  angle_gate_deg:6.5,time_tolerance_ms:1200,history_s:12,max_position_gap_s:4,offline_s:5,
  azimuth_convention:'east_ccw',azimuth_offset_deg:0,time_offset_ms:0,min_model_confidence:.5,
  drone_models_by_device:{'4001':['Dji_Air3_L']}};
@@ -76,15 +76,46 @@ function harness(settings=defaults) {
   const h=harness();
   assert.equal(h.el('enabled').disabled,true);await h.open();
   assert.equal(h.el('enabled').checked,true);
-  assert.equal(h.el('block_unmatched').checked,false);
-  h.el('block_unmatched').checked=true;h.el('block_unmatched').events.input();
+  assert.equal(h.el('block_unmatched').checked,true);
+  assert.equal(h.el('rid_position_enabled').disabled,true,'legacy reader has no RID policy');
+  const rid=harness({...defaults,rid_position_enabled:true,rid_position_gate_m:75,
+    provisional_eo_large_sources:['eo_1112']});
+  await rid.open();
+  assert.equal(rid.el('rid_position_enabled').checked,true);
+  assert.match(rid.el('rid-policy').textContent,/eo_1112/);
+  rid.state.batch={usable_rf_targets:3,usable_rid_positions:2,position_conflicts:1,
+    confirmed:1,class_changed:1,blocked:0};
+  await rid.refresh();
+  assert.match(rid.el('counts').textContent,/RID 位置 2/);
+  assert.match(rid.el('counts').textContent,/连续位置冲突 1/);
+  rid.el('rid_position_gate_m').value='0';
+  rid.el('rid_position_gate_m').events.input();
+  await rid.el('save').click();
+  assert.equal(rid.requests.length,0);
+  rid.el('rid_position_gate_m').value='65';
+  await rid.el('apply').click();
+  assert.equal(rid.state.settings.rid_position_gate_m,65);
+  assert.equal(rid.state.saved_settings.rid_position_gate_m,75);
+  rid.el('rid_position_enabled').checked=false;
+  rid.el('rid_position_enabled').events.input();
+  rid.el('rid_position_enabled').events.change();
+  assert.equal(rid.el('rid_position_gate_m').disabled,true);
+  await rid.el('save').click();
+  assert.equal(rid.state.saved_settings.rid_position_enabled,false);
+  assert.deepEqual(rid.state.saved_settings.provisional_eo_large_sources,['eo_1112']);
+  h.el('block_unmatched').checked=false;h.el('block_unmatched').events.input();
   assert.equal(h.requests.length,0,'a toggle must not send before apply');
-  await h.refresh();assert.equal(h.el('block_unmatched').checked,true,'poll preserves draft');
+  await h.refresh();assert.equal(h.el('block_unmatched').checked,false,'poll preserves draft');
   await h.el('apply').click();
-  assert.equal(h.requests[0].save,false);assert.equal(h.state.settings.block_unmatched,true);
-  assert.equal(h.state.saved_settings.block_unmatched,false);
-  await h.el('save').click();
+  assert.equal(h.requests[0].save,false);assert.equal(h.state.settings.block_unmatched,false);
   assert.equal(h.state.saved_settings.block_unmatched,true);
+  await h.el('save').click();
+  assert.equal(h.state.saved_settings.block_unmatched,false);
+  const reopened=harness(h.state.saved_settings);await reopened.open();
+  assert.equal(reopened.el('block_unmatched').checked,false,'saved opt-out survives reopening');
+  reopened.el('block_unmatched').checked=true;reopened.el('block_unmatched').events.input();
+  await reopened.el('save').click();
+  assert.equal(reopened.state.saved_settings.block_unmatched,true);
   assert.deepEqual(h.requests[1].settings.drone_models_by_device,defaults.drone_models_by_device);
   assert.match(h.el('message').textContent,/已保存并应用/);
   h.online=false;await h.refresh();assert.equal(h.el('save').disabled,true);
@@ -94,13 +125,13 @@ function harness(settings=defaults) {
   assert.equal(p.el('enabled').disabled,true);p.ack();await p.refresh();
   assert.equal(p.el('enabled').checked,false);assert.equal(p.state.saved_settings.enabled,false);
   const stale=harness();await stale.open();
-  stale.el('block_unmatched').checked=true;stale.el('block_unmatched').events.input();
+  stale.el('block_unmatched').checked=false;stale.el('block_unmatched').events.input();
   stale.state.revision++;await stale.refresh();await stale.el('save').click();
   assert.equal(stale.requests.length,0);assert.match(stale.el('message').textContent,/已被修改/);
   const fail=harness();await fail.open();
-  fail.el('block_unmatched').checked=true;fail.el('block_unmatched').events.input();
+  fail.el('block_unmatched').checked=false;fail.el('block_unmatched').events.input();
   fail.mode='fail';await fail.el('save').click();
-  assert.equal(fail.state.settings.block_unmatched,false);
+  assert.equal(fail.state.settings.block_unmatched,true);
   assert.match(fail.el('message').textContent,/permission denied/);
   console.log('RF output panel: defaults, toggle/apply/save, allowlist preservation, ACK, offline, CAS and write-error tests passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});

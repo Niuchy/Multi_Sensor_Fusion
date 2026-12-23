@@ -98,6 +98,9 @@ class FusedTrack:
         )
         self.cls_logp = {c: 0.0 for c in CLASSES}   # 有效已知类别的对数似然
         self.class_updates = 0
+        # Preserve provenance for a narrowly configured EO/RID conflict.
+        # Once any other class or sensor votes, this can never become "sole" again.
+        self.sole_class_vote = None
         # RF model inference is a bounded fallback, not a vote against EO classes.
         self.rf_class_evidence = None
         self.rf_id = None
@@ -249,7 +252,7 @@ class FusedTrack:
         if innovation is not None:
             self._linear_update(*innovation[:3])
 
-    def add_class(self, cls, conf):
+    def add_class(self, cls, conf, *, source=None):
         # unknown 表示设备没有分类结论，不是反对其他类别的证据。
         # 只跳过类别累计；位置更新、来源权重和航迹置信度照常处理。
         if cls == "unknown":
@@ -261,6 +264,11 @@ class FusedTrack:
                 return
             if not np.isfinite(conf) or conf <= 0.0:
                 return
+            vote = (source, cls)
+            if self.class_updates == 0:
+                self.sole_class_vote = vote
+            elif self.sole_class_vote != vote:
+                self.sole_class_vote = None
             self.rf_class_evidence = None
             conf = min(0.999, max(0.001, conf))
             for c in CLASSES:
@@ -369,6 +377,10 @@ class Fusion:
         self.kinds = {sid: s.kind for sid, s in sensors.items()}
         self.station_known = {sid: bool(getattr(s, "station_known", True))
                               for sid, s in sensors.items()}
+        self.rf_bearing_update_enabled = {
+            sid: getattr(s, "rf_bearing_update_enabled", True)
+            for sid, s in sensors.items() if s.kind == "rf_df"
+        }
         self.sig = {
             sid: (float(getattr(s, "sig_az"))
                   if getattr(s, "sig_az", None) is not None
@@ -429,13 +441,13 @@ class Fusion:
         except (TypeError, ValueError):
             return True
 
-    def _apply_track_evidence(self, fused_track, source_track, kind):
+    def _apply_track_evidence(self, fused_track, source_track, kind, sid=None):
         """把设备航迹的分类与 ESM 身份信息附到已关联融合航迹。"""
         if kind in {"eo", "acoustic"} and not source_track.get("class_eligible", True):
             return
         if kind in {"eo", "acoustic"} and source_track.get("cls"):
             fused_track.add_class(
-                source_track["cls"], source_track.get("cls_conf", 0.6)
+                source_track["cls"], source_track.get("cls_conf", 0.6), source=sid
             )
         elif kind == "rf_df":
             if source_track.get("cls"):
@@ -477,6 +489,8 @@ class Fusion:
             return "model_report_time_mismatch"
         if e.get("valid") is not True or e.get("cls") != "drone" or not e.get("model"):
             return e.get("reason", "invalid_model")
+        if e.get("reason") == "unscored_rid_model" and confidence == 0:
+            return "unscored_rid_requires_output_check"
         if not np.isfinite(confidence) or not 0 < confidence <= 1:
             return "invalid_confidence"
         if ft is None or not unique:
@@ -518,7 +532,8 @@ class Fusion:
 
     def remove_sensor(self, sid):
         """运行时撤除一路传感器。其历史贡献会随时间衰减/可观测性删除自然退出。"""
-        for d in (self.pos, self.pos3, self.kinds, self.sig, self.weight, self.station_known):
+        for d in (self.pos, self.pos3, self.kinds, self.sig, self.weight, self.station_known,
+                  self.rf_bearing_update_enabled):
             d.pop(sid, None)
 
     # ---- 雷达关联/更新/起批 ----
@@ -872,7 +887,7 @@ class Fusion:
                     )
                     source_track = observation["track"]
                     self._apply_track_evidence(
-                        fused_track, source_track, kind
+                        fused_track, source_track, kind, sid
                     )
                     used.add(oi)
 
@@ -916,7 +931,7 @@ class Fusion:
                     laser=True,
                 )
                 self._apply_track_evidence(
-                    fused_track, source_track, kind
+                    fused_track, source_track, kind, sid
                 )
                 self.tracks.append(fused_track)
 
@@ -1025,7 +1040,10 @@ class Fusion:
                         Sv = float(Hm @ ft.P @ Hm) + sig ** 2
                         resid = wrap(bt["az"] - exp_az)
                         local_sig = max(float(bt.get("sig_az", sig)), 1e-6)
-                        ft.update_bearing(sp, bt["az"], local_sig, bt.get("el"), bt.get("sig_el"))
+                        # RF can corroborate a track without pulling its state between radar scans.
+                        update_motion = kind != "rf_df" or self.rf_bearing_update_enabled.get(sid, True)
+                        if update_motion:
+                            ft.update_bearing(sp, bt["az"], local_sig, bt.get("el"), bt.get("sig_el"))
                         ft.touch(sid, self.tick)
                         ft.source_bindings[sid] = bt.get("source_track_id", bt["id"])
                         ft.bearing_seen[sid] = float(bt.get("timestamp_ms",
@@ -1038,8 +1056,9 @@ class Fusion:
                         if kind == "acoustic":
                             ft.assoc[sid].update(raw_track_id=bt.get("raw_track_id"),
                                 acoustic_quality=bt.get("acoustic_quality", {}))
-                        self._apply_track_evidence(ft, bt, kind)
+                        self._apply_track_evidence(ft, bt, kind, sid)
                         if kind == "rf_df":
+                            ft.assoc[sid]["bearing_update_enabled"] = update_motion
                             unique = (np.count_nonzero(geometry_matches[:, bi]) == 1
                                       and np.count_nonzero(geometry_matches[fi, :]) == 1)
                             ft.assoc[sid]["rf_class_status"] = self._rf_classification_step(
@@ -1157,7 +1176,7 @@ class Fusion:
                     ft.touch(key[0], self.tick)
                     ft.source_bindings[key[0]] = key[1]
                     ft.assoc[key[0]] = dict(mode="bearing", triangulated=True, az=obs["az"])
-                    self._apply_track_evidence(ft, obs, "eo")
+                    self._apply_track_evidence(ft, obs, "eo", key[0])
                 self.tracks.append(ft)
                 self.eo_pending.pop(pair, None)
         self.pair_used = {p: v for p, v in self.pair_used.items() if p in active_pairs}
@@ -1319,6 +1338,10 @@ class Fusion:
                         keep.source_bindings.update(drop.source_bindings)
                         keep.last_tick = max(keep.last_tick, drop.last_tick)
                         if drop.class_updates:
+                            if not keep.class_updates:
+                                keep.sole_class_vote = drop.sole_class_vote
+                            elif keep.sole_class_vote != drop.sole_class_vote:
+                                keep.sole_class_vote = None
                             for cls, score in drop.cls_logp.items():
                                 keep.cls_logp[cls] += score
                             keep.class_updates += drop.class_updates
@@ -1443,6 +1466,8 @@ class Fusion:
                 assoc=t.assoc,
                 conf_parts={k: round(float(v), 3) for k, v in t.conf_parts.items()},
             )
+            if t.sole_class_vote and t.sole_class_vote[0] and t.sole_class_vote[1] == row["cls"]:
+                row["sole_class_source"] = t.sole_class_vote[0]
             if t.radar_binding is not None:
                 row.update(source_track_id=t.source_track_id,
                     raw_track_id=t.source_track_id, radar_track_id=t.radar_binding[1],

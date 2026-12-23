@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +132,43 @@ class ClassGeometryTests(unittest.TestCase):
         self.assertEqual(row["rf_classification"]["confirmation_reports"], 3)
         self.assertEqual(self.f.tracks[0].class_updates, 0)
         self.assertEqual(_fusion_target_type(row["cls"]), 0)
+
+    def test_rf_association_without_motion_preserves_predicted_state_and_classifies(self):
+        sid = "rf_df_4001"
+        def run(enabled, send):
+            self.f = Fusion({sid: SensorStub(sid, "rf_df", [0, 0, 0],
+                                             rf_bearing_update_enabled=enabled)}, .5)
+            self.step(1000, bts=[])
+            for stamp in (1500, 2000, 2500):
+                bts = [self.bearing(stamp, angle=45.8)] if send else []
+                self.step(stamp, bts=bts, radars=[])
+            return self.f.tracks[0]
+
+        reference = run(False, False)
+        corroborated = run(False, True)
+        corrected = run(True, True)
+        np.testing.assert_array_equal(corroborated.x, reference.x)
+        np.testing.assert_array_equal(corroborated.P, reference.P)
+        self.assertEqual(corroborated.position_observation, reference.position_observation)
+        self.assertEqual(corroborated.position_update_count, 1)
+        self.assertEqual(corroborated.source_bindings[sid], 231)
+        self.assertIn(sid, corroborated.sources_seen)
+        self.assertIs(corroborated.assoc[sid]["bearing_update_enabled"], False)
+        self.assertEqual(corroborated.rf_class_evidence["confirmation_reports"], 3)
+        self.assertIs(corrected.assoc[sid]["bearing_update_enabled"], True)
+        self.assertFalse(np.allclose(corrected.x[:2], reference.x[:2]))
+        self.assertFalse(np.allclose(corrected.x[2:], reference.x[2:]))
+        self.assertFalse(np.allclose(corrected.P, reference.P))
+
+    def test_rf_motion_switch_does_not_disable_eo_bearing_updates(self):
+        self.f.rf_bearing_update_enabled["rf_df_4001"] = False
+        self.f.add_sensor("eo_1112", [0, 0, 0], "eo")
+        self.step(1000, bts=[])
+        self.f.time_s = 1.5
+        self.f.step([], {"eo_1112": [dict(id=12, az=math.radians(45.8), fresh=True)]}, {})
+        track = self.f.tracks[0]
+        self.assertIn("eo_1112", track.assoc)
+        self.assertGreater(track.x[1], 500.)
 
     def test_duplicates_cannot_confirm_or_extend_expiry(self):
         for stamp in (1000, 1100, 1200, 1300):

@@ -18,7 +18,7 @@ from company_protocol import Wgs84Enu, parse_company_packet, radians, workspace_
 from runtime_config import AREA
 from diagnostics import NodeDiagnostics
 from eo_observations import EOObservations
-from rf_classification import RFClassification
+from rf_classification import RFClassification, valid_rid_sn
 from acoustic_tracking import AcousticPolicy, finite
 from device_radar import RadarTrackingPolicy
 from device_station import select_station, valid_lla, vector3, SOURCE_LABELS, REASON_LABELS
@@ -198,6 +198,7 @@ class CompanyInputNode:
             RadarTrackingPolicy(**self._processing_settings(self.config.radar, device_id).get("tracker", {}))
         for device_id in [0, *vars(self.config.esm.devices)]:
             self._rf_azimuth_convention(device_id)
+            self._rf_bearing_update_enabled(device_id)
         self.bus = bus or CompanyDdsBus(source="company_input_node")
         self.diagnostics = NodeDiagnostics("input", self.bus)
         self.stream_id = self.diagnostics.instance_id
@@ -215,6 +216,9 @@ class CompanyInputNode:
                  self.rf_classification.path, sorted(self.rf_classification.devices))
         LOG.info("频侦默认原始方位=%s -> 内部 ENU（东零逆时针）；配置=%s",
                  self._rf_azimuth_convention(0), self.scenario_path)
+        LOG.info("频侦测向直接更新位置和速度：默认=%s，分设备=%s",
+                 self._rf_bearing_update_enabled(0),
+                 {sid: self._rf_bearing_update_enabled(sid) for sid in vars(self.config.esm.devices)})
         self.area = scenario_area(self.config)
         self.batch_period = float(batch_period)
         self.settle_seconds = float(settle_ms) / 1000.0
@@ -235,6 +239,7 @@ class CompanyInputNode:
         self.dropped_old = 0
         self.duplicates = 0
         self.rf_zero_azimuth_filtered = 0
+        self.rf_invalid_azimuth_filtered = 0
         self._last_emit_monotonic = time.monotonic()
         self._last_source_monotonic = None
         self._last_source_timestamp_ms = None
@@ -273,6 +278,8 @@ class CompanyInputNode:
                 info["sig_el"] = math.radians(float(error.elevation_sigma))
             if kind == "radar" and error is not None:
                 info["sig_r"] = float(getattr(error, "range_sigma", 5.0))
+            elif kind == "rf_df":
+                info["rf_bearing_update_enabled"] = self._rf_bearing_update_enabled(info["device_id"])
             elif kind == "eo":
                 # dev_proto provides target distance but no declared range
                 # sigma.  Keep a conservative live-interface default.
@@ -430,26 +437,49 @@ class CompanyInputNode:
             raise ValueError("RF azimuth_convention must be east_ccw or north_cw")
         return convention
 
+    def _rf_bearing_update_enabled(self, device_id):
+        fusion = self._processing_settings(self.config.esm, device_id).get("fusion", {})
+        # Older equipment profiles also opt out. The original demo retains its update.
+        enabled = fusion.get("bearing_update_enabled", not hasattr(self.config, "equipment"))
+        if not isinstance(enabled, bool):
+            raise ValueError(f"RF bearing_update_enabled must be true or false (device={device_id})")
+        return enabled
+
     def _esm(self, obj):
         sid, info = self._use_station("rf_df", obj)
         convention = self._rf_azimuth_convention(obj.device_id)
-        info.update(raw_azimuth_convention=convention, azimuth_frame="enu")
+        info.update(raw_azimuth_convention=convention, azimuth_frame="enu",
+                    rf_bearing_update_enabled=self._rf_bearing_update_enabled(obj.device_id))
         band = f"{float(obj.freq_hz) / 1e9:.2f}GHz"
         raw_azimuth = float(obj.azimuth_deg)
         # Site policy: an RF wire angle of exactly 0 degrees is a placeholder,
         # not a direction measurement. Check BEFORE angle wrapping/rounding;
         # nonzero angles (including 0.01 degrees) are converted exactly once.
-        angle_valid = raw_azimuth != 0.0
+        angle_valid = math.isfinite(raw_azimuth) and 0.0 < abs(raw_azimuth) <= 360.0
         azimuth_enu = 90.0 - raw_azimuth if convention == "north_cw" else raw_azimuth
+        classification = self.rf_classification.classify(obj)
+        # ESMTarget.lng/lat is the aircraft, never the receiver or the operator.
+        # Keep it separate from range/position observations. It only validates
+        # an association at the output boundary and cannot start a track.
+        lon, lat = (getattr(obj, name, None) for name in ("lng_deg", "lat_deg"))
+        target_xy = None
+        if (angle_valid and classification["valid"] and int(obj.target_id) == 0
+                and self.converter.valid(lon, lat) and (float(lon) != 0 or float(lat) != 0)
+                and (lon, lat) != (getattr(obj, "rctrl_lng_deg", None), getattr(obj, "rctrl_lat_deg", None))):
+            target_xy = list(self.converter.to_enu(lon, lat, self.origin[2])[:2])
+        raw_confidence = float(obj.confidence) / 100.0
         return sid, {
-            "track_id": int(obj.target_id),
+            "track_id": classification["source_track_id"],
+            "raw_track_id": int(obj.target_id),
+            "rid_target_xy": target_xy,
             "az": radians(azimuth_enu) if angle_valid else None,
             "raw_azimuth_deg": raw_azimuth,
             "raw_azimuth_convention": convention,
             "azimuth_frame": "enu",  # az is ENU radians for tracker, fusion and UI.
             "angle_valid": angle_valid,
             "fresh": angle_valid,
-            "quality_reasons": [] if angle_valid else ["rf_zero_azimuth_placeholder"],
+            "quality_reasons": [] if angle_valid else [
+                "rf_zero_azimuth_placeholder" if raw_azimuth == 0 else "rf_invalid_azimuth"],
             "proto": obj.brand_model or band,
             "sn_id": obj.sn or None,
             "model": obj.brand_model or None,
@@ -457,8 +487,9 @@ class CompanyInputNode:
             "freq_hz": int(obj.freq_hz),
             "bandwidth_hz": int(obj.bandw_hz),
             "power_dbm": float(obj.power_dbm),
-            "confidence": float(obj.confidence) / 100.0,
-            "rf_classification": self.rf_classification.classify(obj),
+            "confidence": raw_confidence,
+            "raw_confidence": raw_confidence,
+            "rf_classification": classification,
         }
 
     @staticmethod
@@ -526,7 +557,13 @@ class CompanyInputNode:
             timestamp_ms += int(self.eo_observations.profile(obj.device_id)["time_offset_ms"])
         if timestamp_ms <= 0:
             raise ValueError("设备报文缺少有效毫秒时间戳")
-        key = (kind, int(obj.device_id), int(getattr(obj, "track_id", getattr(obj, "target_id", 0))))
+        raw_id = int(getattr(obj, "track_id", getattr(obj, "target_id", 0)))
+        # Several aircraft can share ID 0 and the same packet time. Deduplicate
+        # on the full serial before any of their reports reach the tracker.
+        identity = raw_id
+        if kind == "rf_df" and raw_id == 0:
+            identity = valid_rid_sn(getattr(obj, "sn", "")) or raw_id
+        key = (kind, int(obj.device_id), identity)
         previous = self.last_target_times.get(key)
         if previous is not None and timestamp_ms <= previous:
             self.duplicates += int(timestamp_ms == previous)
@@ -575,7 +612,10 @@ class CompanyInputNode:
             # placeholder to drawing, bearing tracking or fusion. Do not mark
             # this sensor as updated or erase other valid RF targets in the
             # same batch: a placeholder is not evidence of their disappearance.
-            self.rf_zero_azimuth_filtered += 1
+            if measurement["raw_azimuth_deg"] == 0:
+                self.rf_zero_azimuth_filtered += 1
+            else:
+                self.rf_invalid_azimuth_filtered += 1
             return
         batch["measurements"].setdefault(
             sid, self._empty_measurement(self.sensors_info[sid])
@@ -771,6 +811,7 @@ class CompanyInputNode:
             raw_batches=self.tick, pending_batches=len(self.pending),
             duplicates=self.duplicates, dropped_old=self.dropped_old,
             rf_zero_azimuth_filtered=self.rf_zero_azimuth_filtered,
+            rf_invalid_azimuth_filtered=self.rf_invalid_azimuth_filtered,
             last_data_received_at=self.last_data_received_at,
             device_stations=[dict(sensor_id=sid, device_id=info["device_id"],
                                   last_received_at=info.get("last_received_at"),

@@ -19,16 +19,19 @@ import yaml
 
 
 DEFAULTS = dict(enabled=True, points_enabled=True, min_points=2,
+                block_unconfirmed_coasting=False,
                 min_speed_enabled=True, min_speed_mps=1.0,
                 max_speed_enabled=True, max_speed_mps=15.0,
                 height_enabled=True, min_height_m=30.0,
                 reference_radar_id="radar_3152")
-BOOL_KEYS = ("enabled", "points_enabled", "min_speed_enabled", "max_speed_enabled", "height_enabled")
+BOOL_KEYS = ("enabled", "points_enabled", "block_unconfirmed_coasting",
+             "min_speed_enabled", "max_speed_enabled", "height_enabled")
 INITIAL_FILTER_WINDOW_S = 9.0
 HEADER = """# DDS 输出过滤；仅影响正式 FusionMultiTarget，内部航迹和 WebSocket 保留。
 # 点数=不同观测时刻的有效定位更新数，预测/重复/单站纯角度不计数。
 # 速度=m/s，水平融合速度；高度=m，相对 reference_radar_id 的生效站址。
-# 点数、速度上下限、相对高度均仅在融合航迹建立后 [0,9) 秒生效，满9秒不再拦截。
+# 点数、速度上下限、相对高度仅检查前 9 秒。满 9 秒后可单独保护点数不足的雷达滑行航迹。
+# block_unconfirmed_coasting 仅在总开关和点数过滤均启用时生效。
 # enabled 为总开关；points_enabled/min_speed_enabled/max_speed_enabled/height_enabled 独立控制各项。
 # true=开启该项过滤，false=关闭该项过滤；关闭仍保留阈值，网页“保存配置并应用”同步写入。
 # 等于边界允许；启用的判据缺少有效数值时拦截。网页临时应用不自动写盘。
@@ -224,6 +227,13 @@ class OutputFilter:
                         reasons.append("height_unavailable")
                     if height is not None and height < s["min_height_m"]:
                         reasons.append("height_below_min")
+            elif (s["enabled"] and s["points_enabled"] and s["block_unconfirmed_coasting"]
+                  and (type(points) is not int or points < s["min_points"])):
+                # An angle update can touch last_tick without a new range fix.
+                # It must not unblock a two-scan ghost for just this one batch.
+                if row.get("is_coasting") or (row.get("input_mode") == "device_tracks"
+                        and row.get("last_position_update_ms") != timestamp_ms):
+                    reasons.append("coasting_unconfirmed")
             reasons.extend((additional_reasons or {}).get(row["id"], []))
             if not reasons and len(accepted) >= 255:
                 reasons.append("dds_capacity")  # Existing protocol writer has this limit.

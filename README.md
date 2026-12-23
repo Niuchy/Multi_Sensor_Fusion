@@ -76,6 +76,7 @@ bash build_native.sh --equipment-only
 | [`configs/equipment.yaml`](configs/equipment.yaml) | 实装参考原点、设备布站与输入配置 |
 | [`configs/eo_devices.yaml`](configs/eo_devices.yaml) | 各光电设备的坐标、测角、距离有效性与时间补偿策略 |
 | [`configs/rf_devices.yaml`](configs/rf_devices.yaml) | 射频型号白名单、分类证据确认与过期策略 |
+| [`configs/rf_output_filter.yaml`](configs/rf_output_filter.yaml) | 射频辅助、RID 位置复核和未命中拦截 |
 | [`configs/output_filter.yaml`](configs/output_filter.yaml) | 正式 DDS 输出筛选开关与阈值 |
 | [`configs/field_simulator.json`](configs/field_simulator.json) | 独立实装特性仿真的默认参数 |
 
@@ -195,7 +196,9 @@ PORT=8080 EXTERNAL_WS_PORT=11410 bash start_equipment_fusion.sh
 
 在态势台或诊断页点击 **DDS 输出过滤 / 阈值设置**。支持分别开启或关闭：最少有效定位点数、最低水平速度、最高水平速度、最低相对雷达高度。
 
-默认配置为 **2 个有效定位点、1～15 m/s、比参考雷达站高至少 30 m**，仅在每条融合航迹建立后的 **`[0, 9)` 秒**检查。满 9 秒后，这四项规则停止拦截；原有融合输出条件和协议容量限制仍保留。不是必须等满 9 秒才发送，也不是前 9 秒不合格就永久丢弃。
+本版实装配置要求 **3 个有效定位点、1～15 m/s、比参考雷达站高至少 30 m**。四项常规检查在每条融合航迹建立后的 **`[0, 9)` 秒**生效。满 9 秒后，单独的**滑行保护**可继续阻止仅靠外推、点数不足的航迹出报。关闭滑行保护可恢复原时间规则。关闭点数过滤也会同时旁路该保护。
+
+**射频辅助 / 未命中过滤**默认开启类别辅助与“未确认时拦截正式 DDS”。有可用射频数据时，未获确认的雷达未知目标保留在内部航迹中，暂不对外上报。无可用射频数据时旁路。设备 4001 的指定 RID 型号可按序列号接续 ID 为 0 的报告。评分仍保留原值。若上游传入目标经纬度，系统还会核对位置，只对指定光电单独报告的“大型目标”开放位置复核。射频静默目标可能漏报，必要时可在界面关闭拦截并保存。规则与开关见 [DDS 输出过滤操作说明](docs/DDS_OUTPUT_FILTER.md)。
 
 - **应用到当前运行**：临时改变开关和阈值，不写文件。
 - **保存配置并应用**：将开关和阈值一起写回配置，备份原文件，并在融合节点确认后生效；下次启动沿用保存值。
@@ -258,6 +261,7 @@ RK3588 初始化完成后，可在工程根目录执行以下检查。其他 Pyt
 # 网关健康与正式输出筛选状态
 curl --noproxy '*' http://127.0.0.1:8000/health
 curl --noproxy '*' http://127.0.0.1:8000/api/output-filter
+curl --noproxy '*' http://127.0.0.1:8000/api/rf-output-filter
 
 # DDS 主题列表、雷达输入频率、正式融合输出样本
 .rk3588-env/bin/python run_sb_fusion.py inspect list
@@ -273,6 +277,7 @@ curl --noproxy '*' http://127.0.0.1:8000/api/output-filter
 python -B -m unittest discover -s tests -p 'test_*.py'
 node tests/test_debug_ui.js
 node tests/test_output_filter_ui.cjs
+node tests/test_rf_output_filter_ui.cjs
 node tests/test_track_output_status.cjs
 ```
 

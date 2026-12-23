@@ -447,6 +447,7 @@ class APITests(PolicyFixture):
         state=client.get('/api/output-filter').json()
         payload=dict(instance_id=self.policy.instance_id,expected_revision=0,
             expected_saved_hash=self.policy.saved_hash,settings={**DEFAULTS,"min_points":6,
+                "block_unconfirmed_coasting":True,
                 "points_enabled":False,"max_speed_enabled":False,"min_speed_mps":20.,"height_enabled":False},save=True)
         headers={"X-Output-Filter-Token":state["token"]}
         bad=client.post('/api/output-filter/apply',json=payload)

@@ -22,6 +22,7 @@ class SensorStub:
     sig_az: Optional[float] = None
     sig_el: Optional[float] = None
     station_known: bool = True
+    rf_bearing_update_enabled: bool = True
 
     def info(self):
         out = {
@@ -30,6 +31,8 @@ class SensorStub:
             "pos": self.pos.tolist(),
             "online": bool(self.online),
         }
+        if self.kind == "rf_df":
+            out["rf_bearing_update_enabled"] = self.rf_bearing_update_enabled
         for key in ("sig_r", "sig_az", "sig_el"):
             value = getattr(self, key)
             if value is not None:
@@ -54,6 +57,7 @@ def stubs_from_info(sensors_info: Mapping[str, Mapping]) -> Dict[str, SensorStub
             sig_az=(float(info["sig_az"]) if info.get("sig_az") is not None else None),
             sig_el=(float(info["sig_el"]) if info.get("sig_el") is not None else None),
             station_known=bool(info.get("station_known", True)),
+            rf_bearing_update_enabled=info.get("rf_bearing_update_enabled", True),
         )
     return out
 
@@ -170,3 +174,5 @@ def sync_fusion_sensors(fusion, previous_info, sensors_info):
         if sid in fusion.sig and info.get("sig_az") is not None:
             fusion.sig[sid] = float(info["sig_az"])
         fusion.station_known[sid] = bool(info.get("station_known", True))
+        if kind == "rf_df":
+            fusion.rf_bearing_update_enabled[sid] = info.get("rf_bearing_update_enabled", True)

@@ -23,7 +23,7 @@
     const row=(state.decisions || []).find(r => String(r.id) === String(id));
     if (!row) return waiting('当前 DDS 诊断批次没有此航迹，等待同步；诊断最多列出 100 条');
     const life=Number.isFinite(row.track_age_s)?`航迹年龄 ${row.track_age_s.toFixed(3)} 秒；`:'';
-    const phase={initial:'前9秒筛选中；',complete:'前9秒筛选期已结束，点数/速度/高度不再拦截；',
+    const phase={initial:'前9秒筛选中；',complete:'前9秒筛选期已结束，滑行保护和射频判定按各自开关执行；',
       age_unknown:'年龄未知，暂按筛选期检查；',disabled:'阈值总开关已关闭；'}[row.filter_phase]||'';
     const detail=life+phase;
     if (row.passed === false)
